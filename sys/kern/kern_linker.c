@@ -3015,7 +3015,8 @@ sysctl_kld_require_sig(SYSCTL_HANDLER_ARGS)
 	error = sysctl_handle_int(oidp, &val, 0, req);
 	if (error != 0 || req->newptr == NULL)
 		return (error);
-	if ((error = securelevel_gt(req->td->td_ucred, 0)) != 0)
+	if ((error = (req->td == NULL || req->td->td_ucred == NULL) ?
+	    EPERM : securelevel_gt(req->td->td_ucred, 0)) != 0)
 		return (error);
 	val = (val != 0) ? 1 : 0;
 	for (;;) {
@@ -3039,7 +3040,8 @@ sysctl_kld_min_epoch(SYSCTL_HANDLER_ARGS)
 	error = sysctl_handle_64(oidp, &val, 0, req);
 	if (error != 0 || req->newptr == NULL)
 		return (error);
-	if ((error = securelevel_gt(req->td->td_ucred, 0)) != 0)
+	if ((error = (req->td == NULL || req->td->td_ucred == NULL) ?
+	    EPERM : securelevel_gt(req->td->td_ucred, 0)) != 0)
 		return (error);
 	for (;;) {
 		cur = atomic_load_64(&kld_min_epoch);
@@ -3072,13 +3074,13 @@ sysctl_kld_u64_stat(SYSCTL_HANDLER_ARGS)
 }
 
 SYSCTL_PROC(_kern_kld, OID_AUTO, require_sig,
-    CTLTYPE_INT | CTLFLAG_RWTUN | CTLFLAG_SECURE | CTLFLAG_MPSAFE, NULL, 0,
-    sysctl_kld_require_sig, "I",
+    CTLTYPE_INT | CTLFLAG_RWTUN | CTLFLAG_NOFETCH | CTLFLAG_SECURE |
+    CTLFLAG_MPSAFE, NULL, 0, sysctl_kld_require_sig, "I",
     "Require valid boot-key signature on kldload");
 
 SYSCTL_PROC(_kern_kld, OID_AUTO, min_epoch,
-    CTLTYPE_U64 | CTLFLAG_RWTUN | CTLFLAG_SECURE | CTLFLAG_MPSAFE, NULL, 0,
-    sysctl_kld_min_epoch, "QU",
+    CTLTYPE_U64 | CTLFLAG_RWTUN | CTLFLAG_NOFETCH | CTLFLAG_SECURE |
+    CTLFLAG_MPSAFE, NULL, 0, sysctl_kld_min_epoch, "QU",
     "Minimum accepted KMOD signature epoch");
 
 SYSCTL_PROC(_kern_kld, OID_AUTO, verifier_registered,
