@@ -116,6 +116,45 @@ HELP_FILENAME=	loader.help.efi
 # Always add MI sources
 .include	"${BOOTSRC}/loader.mk"
 
+CFLAGS+=	-DATRIUM_BOOT_MANIFEST -I${SRCTOP}/contrib/bearssl/inc
+SRCS+=		atrium_boot_manifest.c
+.if ${MK_LOADER_VERIEXEC} == "no" || ${MK_BEARSSL} == "no"
+.PATH:		${SRCTOP}/contrib/bearssl/src
+CFLAGS+=	-I${SRCTOP}/contrib/bearssl/src ${NO_WDEPRECATED_NON_PROTOTYPE}
+ATRIUM_BRSSL_SRCS= \
+	codec/ccopy.c \
+	codec/dec32be.c \
+	codec/enc32be.c \
+	ec/ec_p256_m31.c \
+	ec/ec_secp256r1.c \
+	ec/ec_secp384r1.c \
+	ec/ec_secp521r1.c \
+	ec/ecdsa_atr.c \
+	ec/ecdsa_i31_bits.c \
+	ec/ecdsa_i31_vrfy_asn1.c \
+	ec/ecdsa_i31_vrfy_raw.c \
+	hash/sha2small.c \
+	int/i31_add.c \
+	int/i31_bitlen.c \
+	int/i31_decmod.c \
+	int/i31_decode.c \
+	int/i31_encode.c \
+	int/i31_fmont.c \
+	int/i31_iszero.c \
+	int/i31_modpow.c \
+	int/i31_montmul.c \
+	int/i31_muladd.c \
+	int/i31_ninv31.c \
+	int/i31_rshift.c \
+	int/i31_sub.c \
+	int/i31_tmont.c \
+	int/i32_div32.c
+SRCS+=		${ATRIUM_BRSSL_SRCS:T}
+.for _bs in ${ATRIUM_BRSSL_SRCS}
+.PATH:		${SRCTOP}/contrib/bearssl/src/${_bs:H}
+.endfor
+.endif
+
 CLEANFILES+=	8x16.c
 
 8x16.c:		${SRCTOP}/contrib/terminus/ter-u16b.bdf

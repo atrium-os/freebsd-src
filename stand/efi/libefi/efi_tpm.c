@@ -1,0 +1,118 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Copyright (c) 2026 Atrium OS Contributors
+ *
+ * UEFI TCG2 measured boot client for Atrium boot manifest (PCR 9).
+ */
+
+#include <stand.h>
+#include <string.h>
+#include <sys/stddef.h>
+
+#include <efi.h>
+#include <efilib.h>
+#include <Protocol/Tcg2.h>
+
+#include "atrium_boot_manifest.h"
+
+static EFI_GUID tcg2_guid = EFI_TCG2_PROTOCOL_GUID;
+static bool pcr9_measured = false;
+
+static EFI_TCG2_PROTOCOL *
+efi_tpm_locate(void)
+{
+	EFI_TCG2_PROTOCOL *tcg2;
+	EFI_TCG2_BOOT_SERVICE_CAPABILITY cap;
+	EFI_STATUS status;
+
+	if (BS == NULL || !boot_services_active)
+		return (NULL);
+
+	tcg2 = NULL;
+	status = BS->LocateProtocol(&tcg2_guid, NULL, (VOID **)&tcg2);
+	if (EFI_ERROR(status) || tcg2 == NULL)
+		return (NULL);
+
+	if (tcg2->GetCapability == NULL || tcg2->HashLogExtendEvent == NULL)
+		return (NULL);
+
+	memset(&cap, 0, sizeof(cap));
+	cap.Size = sizeof(cap);
+	status = tcg2->GetCapability(tcg2, &cap);
+	if (EFI_ERROR(status))
+		return (NULL);
+
+	if (!cap.TPMPresentFlag)
+		return (NULL);
+
+	if ((cap.ActivePcrBanks & EFI_TCG2_BOOT_HASH_ALG_SHA256) == 0)
+		return (NULL);
+
+	return (tcg2);
+}
+
+bool
+efi_tpm_is_present(void)
+{
+	return (efi_tpm_locate() != NULL);
+}
+
+void
+efi_tpm_mark_unmeasured(void)
+{
+	if (!pcr9_measured)
+		setenv("atrium.tpm.pcr9_measured", "0", 1);
+}
+
+int
+efi_tpm_measure_pcr9(const void *data, size_t len, const char *desc)
+{
+	EFI_TCG2_PROTOCOL *tcg2;
+	EFI_TCG2_EVENT *ev;
+	EFI_STATUS status;
+	uint8_t ev_buf[offsetof(EFI_TCG2_EVENT, Event) + 256];
+	size_t desc_len;
+
+	if (pcr9_measured)
+		return (0);
+
+	if (data == NULL || len == 0 || len > ATRIUM_BOOT_MANIFEST_MAX_BYTES) {
+		setenv("atrium.tpm.pcr9_measured", "0", 1);
+		return (EINVAL);
+	}
+
+	if (desc == NULL || desc[0] == '\0')
+		desc = ATRIUM_BOOT_MANIFEST_MAGIC;
+	desc_len = strnlen(desc, 256);
+	if (desc_len == 0) {
+		setenv("atrium.tpm.pcr9_measured", "0", 1);
+		return (EINVAL);
+	}
+
+	tcg2 = efi_tpm_locate();
+	if (tcg2 == NULL) {
+		setenv("atrium.tpm.pcr9_measured", "0", 1);
+		return (ENODEV);
+	}
+
+	memset(ev_buf, 0, sizeof(ev_buf));
+	ev = (EFI_TCG2_EVENT *)ev_buf;
+	ev->Size = (UINT32)(offsetof(EFI_TCG2_EVENT, Event) + desc_len);
+	ev->Header.HeaderSize = sizeof(EFI_TCG2_EVENT_HEADER);
+	ev->Header.HeaderVersion = EFI_TCG2_EVENT_HEADER_VERSION;
+	ev->Header.PCRIndex = ATRIUM_TCG2_PCR9_INDEX;
+	ev->Header.EventType = EV_IPL;
+	memcpy(ev->Event, desc, desc_len);
+
+	status = tcg2->HashLogExtendEvent(tcg2, 0,
+	    (EFI_PHYSICAL_ADDRESS)(uintptr_t)data, (UINT64)len, ev);
+	if (EFI_ERROR(status)) {
+		setenv("atrium.tpm.pcr9_measured", "0", 1);
+		return (efi_status_to_errno(status));
+	}
+
+	pcr9_measured = true;
+	setenv("atrium.tpm.pcr9_measured", "1", 1);
+	return (0);
+}

@@ -80,8 +80,27 @@
 
 #include "loader_efi.h"
 
+#ifdef ATRIUM_BOOT_MANIFEST
+static int
+atrium_efi_autoload(void)
+{
+	int err;
+
+	if (atrium_boot_failed())
+		return (EAUTH);
+	err = efi_autoload();
+	if (err != 0)
+		return (err);
+	return (atrium_boot_pre_exec_check());
+}
+#endif
+
 struct arch_switch archsw = {	/* MI/MD interface boundary */
+#ifdef ATRIUM_BOOT_MANIFEST
+	.arch_autoload = atrium_efi_autoload,
+#else
 	.arch_autoload = efi_autoload,
+#endif
 	.arch_getdev = efi_getdev,
 	.arch_copyin = efi_copyin,
 	.arch_copyout = efi_copyout,
@@ -1576,6 +1595,13 @@ main(int argc, CHAR16 *argv[])
 		if (uefi_boot_mgr &&
 		    !interactive_interrupt("Failed to find bootable partition"))
 			return (EFI_NOT_FOUND);
+
+#ifdef ATRIUM_BOOT_MANIFEST
+	if (atrium_boot_init() != 0 && atrium_boot_failed()) {
+		printf("Atrium boot manifest verification failed; halting boot.\n");
+		return (EFI_SECURITY_VIOLATION);
+	}
+#endif
 
 	autoload_font(false);	/* Set up the font list for console. */
 	efi_init_environment();
