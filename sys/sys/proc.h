@@ -334,6 +334,7 @@ struct thread {
 	u_char		td_pri_class;	/* (t) Scheduling class. */
 	u_char		td_user_pri;	/* (t) User pri from estcpu and nice. */
 	u_char		td_base_user_pri; /* (t) Base user pri */
+	uint8_t		td_klp_universe; /* (k/t) Active KLP patch universe. */
 	uintptr_t	td_rb_list;	/* (k) Robust list head. */
 	uintptr_t	td_rbp_list;	/* (k) Robust priv list head. */
 	uintptr_t	td_rb_inact;	/* (k) Current in-action mutex loc. */
@@ -454,7 +455,7 @@ do {									\
 #define	TDF_SINTR	0x00000008 /* Sleep is interruptible. */
 #define	TDF_TIMEOUT	0x00000010 /* Timing out during sleep. */
 #define	TDF_IDLETD	0x00000020 /* This is a per-CPU idle thread. */
-#define	TDF_UNUSED11	0x00000040 /* Available */
+#define	TDF_KLP_PENDING	0x00000040 /* Pending KLP universe switch. */
 #define	TDF_SIGWAIT	0x00000080 /* Ignore ignored signals */
 #define	TDF_KTH_SUSP	0x00000100 /* kthread is suspended */
 #define	TDF_ALLPROCSUSP	0x00000200 /* suspended by SINGLE_ALLPROC */
@@ -505,6 +506,7 @@ enum {
 	TDA_MOD4,
 	TDA_SCHED_PRIV,
 	TDA_ASYNC_EXIT,
+	TDA_KLP,
 	TDA_MAX,
 };
 #define	TDAI(tda)		(1U << (tda))
@@ -1201,6 +1203,9 @@ void	kqtimer_proc_continue(struct proc *p);
 void	kern_proc_vmmap_resident(struct vm_map *map, struct vm_map_entry *entry,
 	    int *resident_count, bool *super);
 void	kern_yield(int);
+#ifdef KLP
+void	klp_userret(struct thread *td);
+#endif
 void	killjobc(void);
 int	leavepgrp(struct proc *p);
 void	maybe_yield(void);

@@ -159,6 +159,9 @@ LDFLAGS+=	-d
 LDFLAGS+=	-warn-common
 
 LDFLAGS+=	--build-id=sha1
+.if !empty(KERN_OPTS:MKLP) && ${MACHINE_CPUARCH} == "aarch64"
+CFLAGS+=	-fpatchable-function-entry=2,0
+.endif
 
 CFLAGS+=	${DEBUG_FLAGS}
 .if ${MACHINE_CPUARCH} == aarch64 || ${MACHINE_CPUARCH} == amd64 || \

@@ -20,6 +20,18 @@ SECTIONS
     *(.plt)
     *(.iplt)
   }
+  .klp_stub_pool : ALIGN(4096)
+  {
+    PROVIDE(__klp_stub_pool_start = .);
+    KEEP(*(.klp_stub_pool))
+    PROVIDE(__klp_stub_pool_end = .);
+  }
+  .klp.nopatch : ALIGN(16)
+  {
+    PROVIDE(__klp_nopatch_start = .);
+    KEEP(*(.klp.nopatch))
+    PROVIDE(__klp_nopatch_end = .);
+  }
 
   /*
    * Align to the the largest page size the kernel could be built for.

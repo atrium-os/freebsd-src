@@ -16,6 +16,7 @@
 include GENERIC
 ident   ATRIUM
 options SCHED_LAMINAR
+options KLP
 
 # Atrium boot splash: vt(4)'s DEV_SPLASH framework draws a loader-preloaded
 # RGBA PNG (loader `splash="..."`) and suppresses video console text until a
