@@ -108,6 +108,16 @@
 #define	R_AARCH64_LD64_GOT_LO12_NC	312
 #endif
 
+#if defined(__aarch64__)
+#define	KLP_ELF_MACHINE		EM_AARCH64
+#elif defined(__amd64__)
+#define	KLP_ELF_MACHINE		EM_X86_64
+#else
+#error "Unsupported architecture for KLP"
+#endif
+
+#define	KLP_SELF_TARGET_OBJ	"__klp_self__"
+
 #define	KLP_MAX_LOAD_SEGS	16U
 #define	KLP_MAX_FUNCS_PER_PATCH	512U
 #define	KLP_MAX_RELOCS_PER_PATCH 65536U
@@ -368,7 +378,7 @@ klp_parse_elf(const uint8_t *raw, size_t raw_len, struct klp_parsed_elf *pe)
 	    eh->e_ident[EI_VERSION] != EV_CURRENT ||
 	    eh->e_version != EV_CURRENT ||
 	    eh->e_type != ET_DYN ||
-	    eh->e_machine != EM_AARCH64)
+	    eh->e_machine != KLP_ELF_MACHINE)
 		return (EINVAL);
 
 	if (eh->e_phentsize != sizeof(Elf64_Phdr) ||
@@ -550,6 +560,16 @@ klp_parse_elf(const uint8_t *raw, size_t raw_len, struct klp_parsed_elf *pe)
 			return (EINVAL);
 		if (klp_is_denylisted_name(fd->old_name))
 			return (EINVAL);
+#ifdef __amd64__
+		if (fd->old_size < 6U || fd->old_size > KLP_MAX_ELF_SIZE ||
+		    fd->new_size < 6U)
+			return (EINVAL);
+		if (klp_add_u64_overflow(fd->new_addr, fd->new_size, &end) ||
+		    end > pe->image_size ||
+		    !klp_vaddr_in_load_segs(pe, fd->new_addr, fd->new_size,
+		    PF_R | PF_X))
+			return (EINVAL);
+#else
 		if (fd->old_size < 8U || fd->old_size > KLP_MAX_ELF_SIZE ||
 		    fd->new_size < 8U)
 			return (EINVAL);
@@ -559,6 +579,7 @@ klp_parse_elf(const uint8_t *raw, size_t raw_len, struct klp_parsed_elf *pe)
 		    !klp_vaddr_in_load_segs(pe, fd->new_addr, fd->new_size,
 		    PF_R | PF_X))
 			return (EINVAL);
+#endif
 
 		if (i == 0)
 			strlcpy(pe->target_obj, fd->target_obj,
@@ -572,6 +593,7 @@ klp_parse_elf(const uint8_t *raw, size_t raw_len, struct klp_parsed_elf *pe)
 
 	for (i = 0; i < pe->nrelocs; i++) {
 		const struct klp_reloc_desc *rd = &pe->relocs[i];
+		uint64_t rwidth;
 
 		if (rd->reserved != 0)
 			return (EINVAL);
@@ -579,9 +601,23 @@ klp_parse_elf(const uint8_t *raw, size_t raw_len, struct klp_parsed_elf *pe)
 			return (EINVAL);
 		if (!klp_valid_cstr(rd->sym_name, KLP_SYM_NAME_MAX))
 			return (EINVAL);
-		if (!klp_vaddr_in_load_segs(pe, rd->patch_offset,
-		    (rd->reloc_type == R_AARCH64_ABS64 ||
-		    rd->reloc_type == R_AARCH64_PREL64) ? 8 : 4, PF_R))
+		if (strcmp(rd->target_obj, KLP_SELF_TARGET_OBJ) == 0) {
+			if (strcmp(rd->sym_name, KLP_SELF_TARGET_OBJ) != 0 ||
+			    rd->sympos != 0 || rd->addend < 0 ||
+			    (uint64_t)rd->addend >= pe->image_size ||
+			    !klp_vaddr_in_load_segs(pe, (uint64_t)rd->addend,
+			    1, PF_R))
+				return (EINVAL);
+		}
+#ifdef __amd64__
+		rwidth = (rd->reloc_type == R_X86_64_64 ||
+		    rd->reloc_type == R_X86_64_PC64) ? 8 :
+		    (rd->reloc_type == R_X86_64_NONE ? 0 : 4);
+#else
+		rwidth = (rd->reloc_type == R_AARCH64_ABS64 ||
+		    rd->reloc_type == R_AARCH64_PREL64) ? 8 : 4;
+#endif
+		if (!klp_vaddr_in_load_segs(pe, rd->patch_offset, rwidth, PF_R))
 			return (EINVAL);
 	}
 
@@ -643,6 +679,13 @@ klp_read_target_build_id(linker_file_t lf, const char *target_obj,
 		return (klp_parse_note_build_id(
 		    (const uint8_t *)__build_id_start, seclen,
 		    out_id, out_len));
+	}
+
+	if (lf != NULL && lf->note_build_id_addr != NULL &&
+	    lf->note_build_id_size > 0) {
+		return (klp_parse_note_build_id(
+		    (const uint8_t *)lf->note_build_id_addr,
+		    lf->note_build_id_size, out_id, out_len));
 	}
 
 	if (lf == NULL || lf->address == NULL || lf->size < sizeof(*eh))
@@ -773,8 +816,13 @@ klp_func_bounds_valid(linker_file_t lf, uintptr_t old_addr, uint64_t old_size)
 {
 	uint64_t end;
 
+#ifdef __amd64__
+	if (old_addr < VM_MIN_KERNEL_ADDRESS)
+		return (false);
+#else
 	if (old_addr < VM_MIN_KERNEL_ADDRESS || (old_addr & 3U) != 0)
 		return (false);
+#endif
 	if (klp_add_u64_overflow(old_addr, old_size, &end))
 		return (false);
 	if (lf != NULL && lf != linker_kernel_file && lf->address != NULL &&
@@ -815,8 +863,18 @@ klp_register_lf_pool(linker_file_t lf)
 	if (klp_resolve_symbol(lf, "klp_stub_pool_start", 0, false,
 	    &pstart, &dummy_sz) != 0 ||
 	    klp_resolve_symbol(lf, "klp_stub_pool_end", 0, false,
-	    &pend, &dummy_sz) != 0)
+	    &pend, &dummy_sz) != 0) {
+#ifdef __amd64__
+		/*
+		 * On amd64, ET_REL kernel modules are mapped above KERNBASE
+		 * within +/-2 GiB of the kernel's 64 KiB .klp_stub_pool;
+		 * modules without a dedicated pool share the kernel pool.
+		 */
+		return (klp_md_register_pool(lf, 0, 0));
+#else
 		return (ENOENT);
+#endif
+	}
 	if (pstart >= pend)
 		return (EINVAL);
 	return (klp_md_register_pool(lf, pstart, pend));
@@ -876,6 +934,7 @@ klp_get_or_alloc_got(uint64_t val, vm_offset_t got_base, vm_offset_t *got_cursor
 	return ((uintptr_t)p);
 }
 
+#ifdef __aarch64__
 static int
 klp_apply_aarch64_reloc(vm_offset_t mapbase, uint64_t patch_offset,
     uint32_t reloc_type, uintptr_t sym_addr, int64_t addend,
@@ -1125,6 +1184,120 @@ klp_apply_aarch64_reloc(vm_offset_t mapbase, uint64_t patch_offset,
 		return (EINVAL);
 	}
 }
+#endif /* __aarch64__ */
+
+#ifdef __amd64__
+static int
+klp_apply_x86_64_reloc(vm_offset_t mapbase, uint64_t patch_offset,
+    uint32_t reloc_type, uintptr_t sym_addr, int64_t addend,
+    vm_offset_t *tramp_cursor, vm_offset_t tramp_end,
+    vm_offset_t got_base, vm_offset_t *got_cursor, vm_offset_t got_end)
+{
+	uintptr_t where_va = (uintptr_t)(mapbase + patch_offset);
+	uint64_t target = (uint64_t)sym_addr + (uint64_t)addend;
+	int64_t off;
+	uint64_t val64;
+	uint32_t val32u;
+	int32_t val32;
+
+	switch (reloc_type) {
+	case R_X86_64_NONE:
+		return (0);
+
+	case R_X86_64_64:
+		val64 = target;
+		memcpy((void *)where_va, &val64, sizeof(val64));
+		return (0);
+
+	case R_X86_64_PC64:
+		val64 = target - (uint64_t)where_va;
+		memcpy((void *)where_va, &val64, sizeof(val64));
+		return (0);
+
+	case R_X86_64_32:
+		if (target > UINT32_MAX)
+			return (ERANGE);
+		val32u = (uint32_t)target;
+		memcpy((void *)where_va, &val32u, sizeof(val32u));
+		return (0);
+
+	case R_X86_64_32S:
+		if ((int64_t)target < INT32_MIN ||
+		    (int64_t)target > INT32_MAX)
+			return (ERANGE);
+		val32 = (int32_t)(int64_t)target;
+		memcpy((void *)where_va, &val32, sizeof(val32));
+		return (0);
+
+	case R_X86_64_PC32:
+		off = (int64_t)(target - (uint64_t)where_va);
+		if (off < INT32_MIN || off > INT32_MAX)
+			return (ERANGE);
+		val32 = (int32_t)off;
+		memcpy((void *)where_va, &val32, sizeof(val32));
+		return (0);
+
+	case R_X86_64_PLT32:
+		off = (int64_t)(target - (uint64_t)where_va);
+		if (off < INT32_MIN || off > INT32_MAX) {
+			vm_offset_t tramp_va;
+			uint8_t *tp;
+			int32_t disp;
+
+			if (addend != -4)
+				return (EINVAL);
+			if (*tramp_cursor + KLP_TRAMP_SIZE > tramp_end)
+				return (ENOMEM);
+			if (sym_addr < VM_MIN_KERNEL_ADDRESS ||
+			    pmap_extract(kernel_pmap,
+			    trunc_page(sym_addr)) == 0)
+				return (EINVAL);
+
+			tramp_va = *tramp_cursor;
+			*tramp_cursor += KLP_TRAMP_SIZE;
+
+			tp = (uint8_t *)tramp_va;
+			tp[0] = 0xff;
+			tp[1] = 0x25;
+			disp = 2;
+			memcpy(&tp[2], &disp, sizeof(disp));
+			tp[6] = 0xcc;
+			tp[7] = 0xcc;
+			val64 = (uint64_t)sym_addr;
+			memcpy(&tp[8], &val64, sizeof(val64));
+
+			off = (int64_t)(((uint64_t)tramp_va +
+			    (uint64_t)addend) - (uint64_t)where_va);
+			if (off < INT32_MIN || off > INT32_MAX)
+				return (ERANGE);
+		}
+		val32 = (int32_t)off;
+		memcpy((void *)where_va, &val32, sizeof(val32));
+		return (0);
+
+	case R_X86_64_GOTPCREL:
+	case R_X86_64_GOTPCRELX:
+	case R_X86_64_REX_GOTPCRELX: {
+		uintptr_t got_va;
+
+		got_va = klp_get_or_alloc_got((uint64_t)sym_addr, got_base,
+		    got_cursor, got_end);
+		if (got_va == 0)
+			return (ENOMEM);
+		off = (int64_t)(((uint64_t)got_va + (uint64_t)addend) -
+		    (uint64_t)where_va);
+		if (off < INT32_MIN || off > INT32_MAX)
+			return (ERANGE);
+		val32 = (int32_t)off;
+		memcpy((void *)where_va, &val32, sizeof(val32));
+		return (0);
+	}
+
+	default:
+		return (EINVAL);
+	}
+}
+#endif /* __amd64__ */
 
 static int
 klp_map_and_relocate(const struct klp_parsed_elf *pe,
@@ -1140,12 +1313,21 @@ klp_map_and_relocate(const struct klp_parsed_elf *pe,
 	nbranch = 0;
 	ngot = 0;
 	for (i = 0; i < pe->nrelocs; i++) {
+#ifdef __aarch64__
 		if (pe->relocs[i].reloc_type == R_AARCH64_CALL26 ||
 		    pe->relocs[i].reloc_type == R_AARCH64_JUMP26)
 			nbranch++;
 		else if (pe->relocs[i].reloc_type == R_AARCH64_ADR_GOT_PAGE ||
 		    pe->relocs[i].reloc_type == R_AARCH64_LD64_GOT_LO12_NC)
 			ngot++;
+#elif defined(__amd64__)
+		if (pe->relocs[i].reloc_type == R_X86_64_PLT32)
+			nbranch++;
+		else if (pe->relocs[i].reloc_type == R_X86_64_GOTPCREL ||
+		    pe->relocs[i].reloc_type == R_X86_64_GOTPCRELX ||
+		    pe->relocs[i].reloc_type == R_X86_64_REX_GOTPCRELX)
+			ngot++;
+#endif
 	}
 
 	tramp_size = (nbranch > 0) ?
@@ -1159,7 +1341,11 @@ klp_map_and_relocate(const struct klp_parsed_elf *pe,
 	if (obj == NULL)
 		return (ENOMEM);
 
+#ifdef __amd64__
+	mapbase = KERNBASE;
+#else
 	mapbase = vm_map_min(kernel_map);
+#endif
 	error = vm_map_find(kernel_map, obj, 0, &mapbase, total_size, 0,
 	    VMFS_OPTIMAL_SPACE, VM_PROT_READ | VM_PROT_WRITE, VM_PROT_ALL, 0);
 	if (error != KERN_SUCCESS) {
@@ -1186,15 +1372,21 @@ klp_map_and_relocate(const struct klp_parsed_elf *pe,
 			    pe->segs[i].memsz - pe->segs[i].filesz);
 	}
 
-	/* Apply internal .rela.dyn R_AARCH64_RELATIVE relocations if present. */
+	/* Apply internal .rela.dyn RELATIVE relocations if present. */
 	for (i = 0; i < pe->nrela_dyn; i++) {
 		const Elf64_Rela *rela = &pe->rela_dyn[i];
 		uint32_t rtype = (uint32_t)ELF64_R_TYPE(rela->r_info);
 		uint64_t rel_off;
 
+#ifdef __amd64__
+		if (rtype == R_X86_64_NONE)
+			continue;
+		if (rtype != R_X86_64_RELATIVE) {
+#else
 		if (rtype == R_AARCH64_NONE)
 			continue;
 		if (rtype != R_AARCH64_RELATIVE) {
+#endif
 			vm_map_remove(kernel_map, mapbase,
 			    mapbase + total_size);
 			return (EINVAL);
@@ -1223,10 +1415,21 @@ klp_map_and_relocate(const struct klp_parsed_elf *pe,
 	got_end = got_base + got_size;
 
 	for (i = 0; i < pe->nrelocs; i++) {
+		uintptr_t sym_va = reloc_addrs[i];
+
+		if (strcmp(pe->relocs[i].target_obj, KLP_SELF_TARGET_OBJ) == 0)
+			sym_va = (uintptr_t)mapbase;
+#ifdef __amd64__
+		error = klp_apply_x86_64_reloc(mapbase,
+		    pe->relocs[i].patch_offset, pe->relocs[i].reloc_type,
+		    sym_va, pe->relocs[i].addend,
+		    &tramp_cursor, tramp_end, got_base, &got_cursor, got_end);
+#else
 		error = klp_apply_aarch64_reloc(mapbase,
 		    pe->relocs[i].patch_offset, pe->relocs[i].reloc_type,
-		    reloc_addrs[i], pe->relocs[i].addend,
+		    sym_va, pe->relocs[i].addend,
 		    &tramp_cursor, tramp_end, got_base, &got_cursor, got_end);
+#endif
 		if (error != 0) {
 			vm_map_remove(kernel_map, mapbase,
 			    mapbase + total_size);
@@ -1274,7 +1477,11 @@ klp_map_and_relocate(const struct klp_parsed_elf *pe,
 		}
 	}
 
+#ifdef __aarch64__
 	cpu_icache_sync_range((void *)mapbase, total_size);
+#elif defined(__amd64__)
+	klp_md_sync_cpus();
+#endif
 	*out_base = mapbase;
 	*out_size = total_size;
 	return (0);
@@ -1768,7 +1975,10 @@ klp_find_target_cb(linker_file_t lf, void *arg)
 		const struct klp_reloc_desc *rd = &pe->relocs[i];
 		size_t dummy_sz;
 
-		if (strcmp(rd->target_obj, pe->target_obj) == 0) {
+		if (strcmp(rd->target_obj, KLP_SELF_TARGET_OBJ) == 0) {
+			ctx->reloc_addrs[i] = 0;
+			error = 0;
+		} else if (strcmp(rd->target_obj, pe->target_obj) == 0) {
 			error = klp_resolve_symbol(lf, rd->sym_name,
 			    rd->sympos, false, &ctx->reloc_addrs[i], &dummy_sz);
 		} else if (strcmp(rd->target_obj, "kernel") == 0) {
@@ -2617,6 +2827,10 @@ klp_kld_load_cb(void *arg __unused, linker_file_t lf)
 				    &pe->relocs[i];
 				size_t dummy_sz;
 				if (strcmp(rd->target_obj,
+				    KLP_SELF_TARGET_OBJ) == 0) {
+					ctx->reloc_addrs[i] = 0;
+					error = 0;
+				} else if (strcmp(rd->target_obj,
 				    pe->target_obj) == 0)
 					error = klp_resolve_symbol(lf,
 					    rd->sym_name, rd->sympos, false,

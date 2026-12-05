@@ -61,6 +61,18 @@ SECTIONS
   {
     KEEP (*(.fini))
   } =0xCCCCCCCC
+  .klp_stub_pool : ALIGN(4096)
+  {
+    PROVIDE(__klp_stub_pool_start = .);
+    KEEP(*(.klp_stub_pool))
+    PROVIDE(__klp_stub_pool_end = .);
+  }
+  .klp.nopatch : ALIGN(16)
+  {
+    __klp_nopatch_start = .;
+    KEEP(*(.klp.nopatch))
+    __klp_nopatch_end = .;
+  }
   PROVIDE (__etext = .);
   PROVIDE (_etext = .);
   PROVIDE (etext = .);

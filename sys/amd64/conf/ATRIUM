@@ -17,6 +17,8 @@ ident   ATRIUM
 
 include "std.atrium"
 
+options 	KLP
+
 # 64-bit compat syscalls for FreeBSD 4-10 binaries (arm64 never had them).
 nooptions	COMPAT_FREEBSD4
 nooptions	COMPAT_FREEBSD5
