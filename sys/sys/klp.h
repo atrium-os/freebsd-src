@@ -39,6 +39,7 @@
  */
 #define	KLP_FUNCS_SEC		".klp.funcs"
 #define	KLP_RELOC_SEC		".klp.reloc"
+#define	KLP_NAME_SEC		".klp.name"
 #define	KLP_NOPATCH_SEC		".klp.nopatch"
 #define	KLP_STUB_POOL_SEC	".klp_stub_pool"
 
@@ -117,6 +118,11 @@ struct klp_ioc_status {
 	uint32_t	verifier_registered;
 	char		active_name[KLP_PATCH_NAME_MAX];
 };
+
+#ifdef __LP64__
+_Static_assert(sizeof(struct klp_ioc_status) == 104,
+    "klp_ioc_status size mismatch");
+#endif
 
 #define	KLP_IOC_APPLY	_IOW('K', 1, struct klp_ioc_apply)
 #define	KLP_IOC_REVERT	_IOW('K', 2, struct klp_ioc_revert)
