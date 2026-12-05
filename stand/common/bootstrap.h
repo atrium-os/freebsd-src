@@ -35,6 +35,10 @@
 
 #include "readin.h"
 
+#ifdef ATRIUM_BOOT_MANIFEST
+#include "atrium_boot_manifest.h"
+#endif
+
 /* Commands and return values; nonzero return sets command_errmsg != NULL */
 typedef int	(bootblk_cmd_t)(int argc, char *argv[]);
 #define	COMMAND_ERRBUFSZ	(256)

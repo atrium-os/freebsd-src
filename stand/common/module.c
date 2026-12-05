@@ -563,6 +563,16 @@ file_load(char *filename, vm_offset_t dest, struct preloaded_file **result)
 	int i;
 
 	TSENTER2(filename);
+#ifdef ATRIUM_BOOT_MANIFEST
+	error = atrium_boot_on_file_load(filename);
+	if (error != 0) {
+		snprintf(command_errbuf, sizeof(command_errbuf),
+		    "can't verify '%s': boot manifest refused (%s)",
+		    filename, strerror(error));
+		TSEXIT();
+		return (error);
+	}
+#endif
 	dest = md_align(dest);
 
 	error = EFTYPE;
@@ -681,6 +691,16 @@ file_loadraw(const char *fname, const char *type, int insert)
 		TSEXIT();
 		return(NULL);
 	}
+
+#ifdef ATRIUM_BOOT_MANIFEST
+	if (atrium_boot_on_file_load(name) != 0) {
+		snprintf(command_errbuf, sizeof(command_errbuf),
+		    "can't verify '%s': boot manifest refused", name);
+		free(name);
+		TSEXIT();
+		return(NULL);
+	}
+#endif
 
 	if ((fd = open(name, O_RDONLY)) < 0) {
 		snprintf(command_errbuf, sizeof(command_errbuf),
