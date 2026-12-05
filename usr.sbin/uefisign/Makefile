@@ -1,5 +1,5 @@
 PROG=	uefisign
-SRCS=	uefisign.c child.c pe.c
+SRCS=	uefisign.c child.c pe.c pkcs11.c
 MAN=	uefisign.8
 
 LIBADD=	crypto

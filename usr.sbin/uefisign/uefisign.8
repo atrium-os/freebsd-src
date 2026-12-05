@@ -24,7 +24,7 @@
 .\" OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
 .\" SUCH DAMAGE.
 .\"
-.Dd July 11, 2015
+.Dd December 5, 2026
 .Dt UEFISIGN 8
 .Os
 .Sh NAME
@@ -33,6 +33,13 @@
 .Sh SYNOPSIS
 .Nm
 .Fl k Ar key
+.Fl c Ar certificate
+.Fl o Ar output
+.Op Fl v
+.Ar file
+.Nm
+.Fl P Ar pkcs11-module
+.Fl K Ar key-id-or-label
 .Fl c Ar certificate
 .Fl o Ar output
 .Op Fl v
@@ -55,12 +62,50 @@ Note that this does not verify the correctness of the signature;
 only that the file contains a signature.
 .It Fl k
 Name of file containing the private key used to sign the binary.
+Mutually exclusive with
+.Fl P
+and
+.Fl K .
+.It Fl P
+Path to a PKCS#11 shared library module (for example
+.Pa libykcs11.so )
+containing the hardware token private key.
+Must be specified together with
+.Fl K .
+.It Fl K
+Key selector on the PKCS#11 token: either a hexadecimal
+.Dv CKA_ID
+(optionally prefixed with
+.Ql id:
+or
+.Ql 0x )
+or a
+.Dv CKA_LABEL
+(optionally prefixed with
+.Ql label: ) .
+Must be specified together with
+.Fl P .
 .It Fl c
 Name of file containing the certificate used to sign the binary.
 .It Fl o
 Name of file to write the signed binary to.
 .It Fl v
 Be verbose.
+.El
+.Sh ENVIRONMENT
+When signing with a PKCS#11 token
+.Pq Fl P No and Fl K ,
+the token user PIN is obtained from the first applicable source:
+.Bl -tag -width UEFISIGN_PKCS11_PIN_FD
+.It Ev UEFISIGN_PKCS11_PIN_FD
+File descriptor number from which to read the PIN (a single line).
+.It Ev UEFISIGN_PKCS11_PIN
+Token PIN string.
+.It Interactive prompt
+If neither environment variable is set and the token requires login,
+.Nm
+prompts for the PIN on the controlling terminal using
+.Xr readpassphrase 3 .
 .El
 .Sh EXIT STATUS
 The
@@ -71,10 +116,14 @@ Generate self-signed certificate and use it to sign a binary:
 .Dl /usr/share/examples/uefisign/uefikeys testcert
 .Dl uefisign -c testcert.pem -k testcert.key -o signed-binary binary
 .Pp
+Sign a binary using a PKCS#11 hardware token key:
+.Dl uefisign -c boot.pem -P /usr/local/lib/libykcs11.so -K 01 -o loader.efi.signed loader.efi
+.Pp
 View signature:
 .Dl uefisign -Vv binary
 .Sh SEE ALSO
 .Xr openssl 1 ,
+.Xr readpassphrase 3 ,
 .Xr loader 8 ,
 .Xr uefi 8
 .Sh HISTORY

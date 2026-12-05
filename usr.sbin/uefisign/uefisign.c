@@ -30,11 +30,15 @@
  */
 
 #include <sys/cdefs.h>
+#ifndef __FreeBSD__
+#include <sys/socket.h>
+#endif
 #include <sys/wait.h>
 #include <assert.h>
 #include <err.h>
 #include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -47,11 +51,14 @@
 #include "uefisign.h"
 #include "magic.h"
 
+#define	MAX_IPC_CHUNK	(16U * 1024U * 1024U)
+
 static void
 usage(void)
 {
 
 	fprintf(stderr, "usage: uefisign -c cert -k key -o outfile [-v] file\n"
+			"       uefisign -c cert -P module -K keyid -o outfile [-v] file\n"
 			"       uefisign -V [-c cert] [-v] file\n");
 	exit(1);
 }
@@ -80,37 +87,69 @@ checked_fopen(const char *path, const char *mode)
 	return (fp);
 }
 
+static void
+write_exact(int fd, const void *buf, size_t len)
+{
+	const unsigned char *p = buf;
+	size_t off = 0;
+	ssize_t ret;
+
+	while (off < len) {
+		ret = write(fd, p + off, len - off);
+		if (ret < 0) {
+			if (errno == EINTR)
+				continue;
+			err(1, "write");
+		}
+		if (ret == 0)
+			errx(1, "short write");
+		off += (size_t)ret;
+	}
+}
+
+static void
+read_exact(int fd, void *buf, size_t len)
+{
+	unsigned char *p = buf;
+	size_t off = 0;
+	ssize_t ret;
+
+	while (off < len) {
+		ret = read(fd, p + off, len - off);
+		if (ret < 0) {
+			if (errno == EINTR)
+				continue;
+			err(1, "read");
+		}
+		if (ret == 0)
+			errx(1, "unexpected EOF on pipe");
+		off += (size_t)ret;
+	}
+}
+
 void
 send_chunk(const void *buf, size_t len, int pipefd)
 {
-	ssize_t ret;
 
-	ret = write(pipefd, &len, sizeof(len));
-	if (ret != sizeof(len))
-		err(1, "write");
-	ret = write(pipefd, buf, len);
-	if (ret != (ssize_t)len)
-		err(1, "write");
+	write_exact(pipefd, &len, sizeof(len));
+	write_exact(pipefd, buf, len);
 }
 
 void
 receive_chunk(void **bufp, size_t *lenp, int pipefd)
 {
-	ssize_t ret;
 	size_t len;
 	void *buf;
 
-	ret = read(pipefd, &len, sizeof(len));
-	if (ret != sizeof(len))
-		err(1, "read");
+	read_exact(pipefd, &len, sizeof(len));
+	if (len == 0 || len > MAX_IPC_CHUNK)
+		errx(1, "invalid IPC chunk size %zu", len);
 
 	buf = calloc(1, len);
 	if (buf == NULL)
 		err(1, "calloc");
 
-	ret = read(pipefd, buf, len);
-	if (ret != (ssize_t)len)
-		err(1, "read");
+	read_exact(pipefd, buf, len);
 
 	*bufp = buf;
 	*lenp = len;
@@ -119,7 +158,8 @@ receive_chunk(void **bufp, size_t *lenp, int pipefd)
 static char *
 bin2hex(const char *bin, size_t bin_len)
 {
-	unsigned char *hex, *tmp, ch;
+	char *hex, *tmp;
+	unsigned char ch;
 	size_t hex_len;
 	size_t i;
 
@@ -130,8 +170,8 @@ bin2hex(const char *bin, size_t bin_len)
 
 	tmp = hex;
 	for (i = 0; i < bin_len; i++) {
-		ch = bin[i];
-		tmp += sprintf(tmp, "%02x", ch);
+		ch = (unsigned char)bin[i];
+		tmp += snprintf(tmp, 3, "%02x", ch);
 	}
 
 	return (hex);
@@ -148,7 +188,8 @@ bin2hex(const char *bin, size_t bin_len)
  * osslsigncode.
  */
 static void
-magic(PKCS7 *pkcs7, const char *digest, size_t digest_len)
+magic(PKCS7 *pkcs7, const char *digest, size_t digest_len,
+    struct pkcs11_ctx *p11, EVP_PKEY *pubkey, const EVP_MD *md)
 {
 	BIO *bio, *t_bio;
 	ASN1_TYPE *t;
@@ -169,7 +210,7 @@ magic(PKCS7 *pkcs7, const char *digest, size_t digest_len)
 	if (magic_conf == NULL)
 		err(1, "asprintf");
 
-	bio = BIO_new_mem_buf((void *)magic_conf, -1);
+	bio = BIO_new_mem_buf(magic_conf, -1);
 	if (bio == NULL) {
 		ERR_print_errors_fp(stderr);
 		errx(1, "BIO_new_mem_buf(3) failed");
@@ -204,10 +245,13 @@ magic(PKCS7 *pkcs7, const char *digest, size_t digest_len)
 	 * the actual signing.
 	 */
 	len = i2d_ASN1_TYPE(t, NULL);
-	tmp = buf = calloc(1, len);
+	if (len <= 2)
+		errx(1, "unexpected ASN1 length %d", len);
+	tmp = buf = calloc(1, (size_t)len);
 	if (tmp == NULL)
 		err(1, "calloc");
 	i2d_ASN1_TYPE(t, &tmp);
+	ASN1_TYPE_free(t);
 
 	/*
 	 * We now have contents of 't' stuffed into memory buffer 'buf'.
@@ -223,10 +267,87 @@ magic(PKCS7 *pkcs7, const char *digest, size_t digest_len)
 
 	BIO_write(t_bio, buf + 2, len - 2);
 
-	ok = PKCS7_dataFinal(pkcs7, t_bio);
-	if (ok == 0) {
-		ERR_print_errors_fp(stderr);
-		errx(1, "PKCS7_dataFinal(3) failed");
+	if (p11 == NULL) {
+		ok = PKCS7_dataFinal(pkcs7, t_bio);
+		if (ok == 0) {
+			ERR_print_errors_fp(stderr);
+			errx(1, "PKCS7_dataFinal(3) failed");
+		}
+	} else {
+		PKCS7_SIGNER_INFO *si;
+		unsigned char md_data[EVP_MAX_MD_SIZE];
+		unsigned int md_len = 0;
+		unsigned char attr_digest[EVP_MAX_MD_SIZE];
+		unsigned int attr_digest_len = 0;
+		unsigned char *abuf = NULL;
+		int alen;
+		unsigned char *sig = NULL;
+		size_t sig_len = 0;
+		EVP_MD_CTX *vctx;
+
+		BIO_free_all(t_bio);
+
+		if ((unsigned char)buf[0] != 0x30 ||
+		    (unsigned char)buf[1] >= 0x80)
+			errx(1, "unexpected SpcIndirectDataContent DER header");
+
+		si = sk_PKCS7_SIGNER_INFO_value(pkcs7->d.sign->signer_info, 0);
+		if (si == NULL)
+			errx(1, "missing PKCS7 signer info");
+		if (!PKCS7_get_signed_attribute(si, NID_pkcs9_signingTime)) {
+			if (!PKCS7_add0_attrib_signing_time(si, NULL)) {
+				ERR_print_errors_fp(stderr);
+				errx(1, "PKCS7_add0_attrib_signing_time failed");
+			}
+		}
+		if (!EVP_Digest(buf + 2, (size_t)(len - 2), md_data, &md_len,
+		    md, NULL)) {
+			ERR_print_errors_fp(stderr);
+			errx(1, "EVP_Digest failed");
+		}
+		if (!PKCS7_add1_attrib_digest(si, md_data, md_len)) {
+			ERR_print_errors_fp(stderr);
+			errx(1, "PKCS7_add1_attrib_digest failed");
+		}
+
+		alen = ASN1_item_i2d((ASN1_VALUE *)si->auth_attr, &abuf,
+		    ASN1_ITEM_rptr(PKCS7_ATTR_SIGN));
+		if (alen <= 0 || abuf == NULL) {
+			ERR_print_errors_fp(stderr);
+			errx(1, "ASN1_item_i2d(PKCS7_ATTR_SIGN) failed");
+		}
+		if (!EVP_Digest(abuf, (size_t)alen, attr_digest,
+		    &attr_digest_len, md, NULL)) {
+			OPENSSL_free(abuf);
+			ERR_print_errors_fp(stderr);
+			errx(1, "EVP_Digest(auth_attr) failed");
+		}
+		if (pkcs11_sign_digest(p11, pubkey, attr_digest,
+		    attr_digest_len, &sig, &sig_len) != 0) {
+			OPENSSL_free(abuf);
+			errx(1, "PKCS#11 signing failed");
+		}
+
+		vctx = EVP_MD_CTX_new();
+		if (vctx == NULL ||
+		    EVP_DigestVerifyInit(vctx, NULL, md, NULL, pubkey) != 1 ||
+		    EVP_DigestVerifyUpdate(vctx, abuf, (size_t)alen) != 1 ||
+		    EVP_DigestVerifyFinal(vctx, sig, sig_len) != 1) {
+			EVP_MD_CTX_free(vctx);
+			free(sig);
+			OPENSSL_free(abuf);
+			ERR_print_errors_fp(stderr);
+			errx(1, "PKCS#11 signature verification against certificate failed");
+		}
+		EVP_MD_CTX_free(vctx);
+		OPENSSL_free(abuf);
+
+		if (!ASN1_STRING_set(si->enc_digest, sig, (int)sig_len)) {
+			free(sig);
+			ERR_print_errors_fp(stderr);
+			errx(1, "ASN1_STRING_set failed");
+		}
+		free(sig);
 	}
 
 	t = ASN1_TYPE_new();
@@ -235,25 +356,39 @@ magic(PKCS7 *pkcs7, const char *digest, size_t digest_len)
 	ASN1_TYPE_set(t, V_ASN1_SEQUENCE, s);
 
 	PKCS7_set0_type_other(pkcs7->d.sign->contents, nid, t);
+
+	free(buf);
+	NCONF_free(cnf);
+	BIO_free(bio);
+	free(magic_conf);
+	free(digest_hex);
 }
 
 static void
-sign(X509 *cert, EVP_PKEY *key, int pipefd)
+sign(X509 *cert, EVP_PKEY *key, struct pkcs11_ctx *p11, int pipefd)
 {
 	PKCS7 *pkcs7;
 	BIO *bio, *out;
 	const EVP_MD *md;
+	EVP_PKEY *sign_key;
 	PKCS7_SIGNER_INFO *info;
 	void *digest, *signature;
 	size_t digest_len, signature_len;
+	long mem_len;
 	int ok;
 
 	assert(cert != NULL);
-	assert(key != NULL);
+	assert((key != NULL) ^ (p11 != NULL));
+
+	sign_key = (key != NULL) ? key : X509_get0_pubkey(cert);
+	if (sign_key == NULL) {
+		ERR_print_errors_fp(stderr);
+		errx(1, "certificate does not contain a public key");
+	}
 
 	receive_chunk(&digest, &digest_len, pipefd);
 
-	bio = BIO_new_mem_buf(digest, digest_len);
+	bio = BIO_new_mem_buf(digest, (int)digest_len);
 	if (bio == NULL) {
 		ERR_print_errors_fp(stderr);
 		errx(1, "BIO_new_mem_buf(3) failed");
@@ -271,7 +406,7 @@ sign(X509 *cert, EVP_PKEY *key, int pipefd)
 		errx(1, "EVP_get_digestbyname(\"%s\") failed", DIGEST);
 	}
 
-	info = PKCS7_sign_add_signer(pkcs7, cert, key, md, 0);
+	info = PKCS7_sign_add_signer(pkcs7, cert, sign_key, md, 0);
 	if (info == NULL) {
 		ERR_print_errors_fp(stderr);
 		errx(1, "PKCS7_sign_add_signer(3) failed");
@@ -284,7 +419,7 @@ sign(X509 *cert, EVP_PKEY *key, int pipefd)
 	PKCS7_add_signed_attribute(info, NID_pkcs9_contentType,
 	    V_ASN1_OBJECT, OBJ_txt2obj("1.3.6.1.4.1.311.2.1.4", 1));
 
-	magic(pkcs7, digest, digest_len);
+	magic(pkcs7, digest, digest_len, p11, sign_key, md);
 
 #if 0
 	out = BIO_new(BIO_s_file());
@@ -306,16 +441,19 @@ sign(X509 *cert, EVP_PKEY *key, int pipefd)
 		errx(1, "i2d_PKCS7_bio(3) failed");
 	}
 
-	signature_len = BIO_get_mem_data(out, &signature);
-	if (signature_len <= 0) {
+	mem_len = BIO_get_mem_data(out, &signature);
+	if (mem_len <= 0) {
 		ERR_print_errors_fp(stderr);
 		errx(1, "BIO_get_mem_data(3) failed");
 	}
-
-	(void)BIO_set_close(out, BIO_NOCLOSE);
-	BIO_free(out);
+	signature_len = (size_t)mem_len;
 
 	send_chunk(signature, signature_len, pipefd);
+
+	BIO_free(out);
+	PKCS7_free(pkcs7);
+	BIO_free(bio);
+	free(digest);
 }
 
 static int
@@ -327,6 +465,9 @@ wait_for_child(pid_t pid)
 	if (pid == -1)
 		err(1, "waitpid");
 
+	if (!WIFEXITED(status))
+		return (1);
+
 	return (WEXITSTATUS(status));
 }
 
@@ -336,14 +477,28 @@ main(int argc, char **argv)
 	int ch, error;
 	bool Vflag = false, vflag = false;
 	const char *certpath = NULL, *keypath = NULL, *outpath = NULL, *inpath = NULL;
+	const char *pkcs11_mod = NULL, *pkcs11_key = NULL;
 	FILE *certfp = NULL, *keyfp = NULL;
 	X509 *cert = NULL;
 	EVP_PKEY *key = NULL;
+	struct pkcs11_ctx *p11 = NULL;
 	pid_t pid;
 	int pipefds[2];
 
-	while ((ch = getopt(argc, argv, "Vc:k:o:v")) != -1) {
+	while ((ch = getopt(argc, argv, "K:P:Vc:k:o:v")) != -1) {
 		switch (ch) {
+		case 'K':
+			if (pkcs11_key == NULL)
+				pkcs11_key = checked_strdup(optarg);
+			else
+				errx(1, "-K can only be specified once");
+			break;
+		case 'P':
+			if (pkcs11_mod == NULL)
+				pkcs11_mod = checked_strdup(optarg);
+			else
+				errx(1, "-P can only be specified once");
+			break;
 		case 'V':
 			Vflag = true;
 			break;
@@ -383,15 +538,24 @@ main(int argc, char **argv)
 			errx(1, "-V and -c are mutually exclusive");
 		if (keypath != NULL)
 			errx(1, "-V and -k are mutually exclusive");
+		if (pkcs11_mod != NULL)
+			errx(1, "-V and -P are mutually exclusive");
+		if (pkcs11_key != NULL)
+			errx(1, "-V and -K are mutually exclusive");
 		if (outpath != NULL)
 			errx(1, "-V and -o are mutually exclusive");
 	} else {
 		if (certpath == NULL)
 			errx(1, "-c option is mandatory");
-		if (keypath == NULL)
-			errx(1, "-k option is mandatory");
 		if (outpath == NULL)
 			errx(1, "-o option is mandatory");
+		if (keypath != NULL &&
+		    (pkcs11_mod != NULL || pkcs11_key != NULL))
+			errx(1, "-k and -P/-K are mutually exclusive");
+		if ((pkcs11_mod != NULL) != (pkcs11_key != NULL))
+			errx(1, "-P and -K must be specified together");
+		if (keypath == NULL && pkcs11_mod == NULL)
+			errx(1, "either -k or -P/-K is mandatory");
 	}
 
 	inpath = argv[0];
@@ -400,7 +564,11 @@ main(int argc, char **argv)
 	    OPENSSL_INIT_LOAD_CRYPTO_STRINGS |
 	    OPENSSL_INIT_ADD_ALL_CIPHERS | OPENSSL_INIT_ADD_ALL_DIGESTS, NULL);
 
+#ifdef __FreeBSD__
 	error = pipe(pipefds);
+#else
+	error = socketpair(AF_UNIX, SOCK_STREAM, 0, pipefds);
+#endif
 	if (error != 0)
 		err(1, "pipe");
 
@@ -418,20 +586,34 @@ main(int argc, char **argv)
 	if (!Vflag) {
 		certfp = checked_fopen(certpath, "r");
 		cert = PEM_read_X509(certfp, NULL, NULL, NULL);
+		fclose(certfp);
 		if (cert == NULL) {
 			ERR_print_errors_fp(stderr);
 			errx(1, "failed to load certificate from %s", certpath);
 		}
 
-		keyfp = checked_fopen(keypath, "r");
-		key = PEM_read_PrivateKey(keyfp, NULL, NULL, NULL);
-		if (key == NULL) {
-			ERR_print_errors_fp(stderr);
-			errx(1, "failed to load private key from %s", keypath);
+		if (keypath != NULL) {
+			keyfp = checked_fopen(keypath, "r");
+			key = PEM_read_PrivateKey(keyfp, NULL, NULL, NULL);
+			fclose(keyfp);
+			if (key == NULL) {
+				ERR_print_errors_fp(stderr);
+				errx(1, "failed to load private key from %s",
+				    keypath);
+			}
+		} else {
+			p11 = pkcs11_open(pkcs11_mod, pkcs11_key);
+			if (p11 == NULL)
+				errx(1, "failed to open PKCS#11 key %s",
+				    pkcs11_key);
 		}
 
-		sign(cert, key, pipefds[0]);
+		sign(cert, key, p11, pipefds[0]);
+		pkcs11_close(p11);
+		EVP_PKEY_free(key);
+		X509_free(cert);
 	}
 
+	close(pipefds[0]);
 	exit(wait_for_child(pid));
 }

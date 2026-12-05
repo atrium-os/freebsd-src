@@ -30,11 +30,13 @@
  */
 
 #include <sys/param.h>
+#ifdef __FreeBSD__
 #include <sys/capsicum.h>
+#include <capsicum_helpers.h>
+#endif
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <assert.h>
-#include <capsicum_helpers.h>
 #include <err.h>
 #include <errno.h>
 #include <stdio.h>
@@ -232,8 +234,10 @@ child(const char *inpath, const char *outpath, int pipefd,
 	if (outpath != NULL)
 		outfp = checked_fopen(outpath, "w");
 
+#ifdef __FreeBSD__
 	if (caph_enter() < 0)
 		err(1, "cap_enter");
+#endif
 
 	x = calloc(1, sizeof(*x));
 	if (x == NULL)

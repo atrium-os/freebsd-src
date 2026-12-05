@@ -73,6 +73,9 @@ struct executable {
 };
 
 
+struct executable;
+struct pkcs11_ctx;
+
 FILE	*checked_fopen(const char *path, const char *mode);
 void	send_chunk(const void *buf, size_t len, int pipefd);
 void	receive_chunk(void **bufp, size_t *lenp, int pipefd);
@@ -86,5 +89,21 @@ size_t	signature_size(const struct executable *x);
 void	show_certificate(const struct executable *x);
 void	range_check(const struct executable *x,
 	    off_t off, size_t len, const char *name);
+
+struct pkcs11_ctx *pkcs11_open(const char *mod_path, const char *key_spec);
+int	pkcs11_sign_digest(struct pkcs11_ctx *ctx, EVP_PKEY *pubkey,
+	    const unsigned char *digest, size_t digest_len,
+	    unsigned char **sig_out, size_t *sig_len_out);
+void	pkcs11_close(struct pkcs11_ctx *ctx);
+
+int	pkcs11_parse_hex_id(const char *hex, unsigned char *buf, size_t buf_sz,
+	    size_t *out_len);
+int	pkcs11_ecdsa_raw_to_der(const unsigned char *raw, size_t raw_len,
+	    unsigned char **der_out, size_t *der_len_out);
+int	pkcs11_rsa_pkcs_digest_info(const unsigned char *digest,
+	    size_t digest_len, unsigned char **out, size_t *out_len);
+int	pkcs11_read_pin_from_fd(int fd, char *buf, size_t buf_sz,
+	    size_t *out_len);
+void	pkcs11_zeroize(void *ptr, size_t len);
 
 #endif /* !EFISIGN_H */
