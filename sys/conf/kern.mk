@@ -211,6 +211,19 @@ CFLAGS+=	-mno-relax
 CFLAGS.clang+=	-mno-aes -mno-avx
 CFLAGS+=	-mcmodel=kernel -mno-red-zone -mno-mmx -mno-sse -msoft-float \
 		-fno-asynchronous-unwind-tables
+.if defined(KERN_OPTS) && !empty(KERN_OPTS:MKLP)
+_KLP_ENABLED_AMD64=	1
+.elif exists(opt_global.h)
+_KLP_ENABLED_AMD64!=	grep -w KLP opt_global.h || true ; echo
+.endif
+.if !empty(_KLP_ENABLED_AMD64)
+.if empty(CFLAGS:M-fpatchable-function-entry=*)
+CFLAGS += -fpatchable-function-entry=5,0
+.endif
+.if empty(LDFLAGS:M*--build-id*)
+LDFLAGS += -Wl,--build-id=sha1
+.endif
+.endif
 INLINE_LIMIT?=	8000
 .endif
 

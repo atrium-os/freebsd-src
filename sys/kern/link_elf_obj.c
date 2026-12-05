@@ -399,6 +399,7 @@ link_elf_link_preload(linker_class_t cls, const char *filename,
 	for (i = 0; i < hdr->e_shnum; i++) {
 		switch (shdr[i].sh_type) {
 		case SHT_PROGBITS:
+		case SHT_NOTE:
 		case SHT_NOBITS:
 #ifdef __amd64__
 		case SHT_X86_64_UNWIND:
@@ -485,6 +486,7 @@ link_elf_link_preload(linker_class_t cls, const char *filename,
 	for (i = 0; i < hdr->e_shnum; i++) {
 		switch (shdr[i].sh_type) {
 		case SHT_PROGBITS:
+		case SHT_NOTE:
 		case SHT_NOBITS:
 #ifdef __amd64__
 		case SHT_X86_64_UNWIND:
@@ -497,6 +499,8 @@ link_elf_link_preload(linker_class_t cls, const char *filename,
 			    (void *)shdr[i].sh_addr;
 			if (shdr[i].sh_type == SHT_PROGBITS)
 				ef->progtab[pb].name = "<<PROGBITS>>";
+			else if (shdr[i].sh_type == SHT_NOTE)
+				ef->progtab[pb].name = "<<NOTE>>";
 #ifdef __amd64__
 			else if (shdr[i].sh_type == SHT_X86_64_UNWIND)
 				ef->progtab[pb].name = "<<UNWIND>>";
@@ -574,6 +578,14 @@ link_elf_link_preload(linker_class_t cls, const char *filename,
 					lf->dtors_addr = ef->progtab[pb].addr;
 					lf->dtors_size = shdr[i].sh_size;
 				}
+			}
+
+			if (shdr[i].sh_type == SHT_NOTE &&
+			    ef->progtab[pb].name != NULL &&
+			    strcmp(ef->progtab[pb].name,
+			    ".note.gnu.build-id") == 0) {
+				lf->note_build_id_addr = ef->progtab[pb].addr;
+				lf->note_build_id_size = shdr[i].sh_size;
 			}
 
 			/* Update all symbol values with the offset. */
@@ -838,6 +850,7 @@ link_elf_load_file(linker_class_t cls, const char *filename,
 			continue;
 		switch (shdr[i].sh_type) {
 		case SHT_PROGBITS:
+		case SHT_NOTE:
 		case SHT_NOBITS:
 #ifdef __amd64__
 		case SHT_X86_64_UNWIND:
@@ -961,6 +974,7 @@ link_elf_load_file(linker_class_t cls, const char *filename,
 			continue;
 		switch (shdr[i].sh_type) {
 		case SHT_PROGBITS:
+		case SHT_NOTE:
 		case SHT_NOBITS:
 #ifdef __amd64__
 		case SHT_X86_64_UNWIND:
@@ -1040,6 +1054,7 @@ link_elf_load_file(linker_class_t cls, const char *filename,
 			continue;
 		switch (shdr[i].sh_type) {
 		case SHT_PROGBITS:
+		case SHT_NOTE:
 		case SHT_NOBITS:
 #ifdef __amd64__
 		case SHT_X86_64_UNWIND:
@@ -1082,6 +1097,8 @@ link_elf_load_file(linker_class_t cls, const char *filename,
 				}
 			} else if (shdr[i].sh_type == SHT_PROGBITS)
 				ef->progtab[pb].name = "<<PROGBITS>>";
+			else if (shdr[i].sh_type == SHT_NOTE)
+				ef->progtab[pb].name = "<<NOTE>>";
 #ifdef __amd64__
 			else if (shdr[i].sh_type == SHT_X86_64_UNWIND)
 				ef->progtab[pb].name = "<<UNWIND>>";
@@ -1128,7 +1145,8 @@ link_elf_load_file(linker_class_t cls, const char *filename,
 			ef->progtab[pb].size = shdr[i].sh_size;
 			ef->progtab[pb].flags = shdr[i].sh_flags;
 			ef->progtab[pb].sec = i;
-			if (shdr[i].sh_type == SHT_PROGBITS
+			if (shdr[i].sh_type == SHT_PROGBITS ||
+			    shdr[i].sh_type == SHT_NOTE
 #ifdef __amd64__
 			    || shdr[i].sh_type == SHT_X86_64_UNWIND
 #endif
@@ -1143,6 +1161,15 @@ link_elf_load_file(linker_class_t cls, const char *filename,
 				if (resid != 0){
 					error = EINVAL;
 					goto out;
+				}
+				if (shdr[i].sh_type == SHT_NOTE &&
+				    ef->progtab[pb].name != NULL &&
+				    strcmp(ef->progtab[pb].name,
+				    ".note.gnu.build-id") == 0) {
+					lf->note_build_id_addr =
+					    ef->progtab[pb].addr;
+					lf->note_build_id_size =
+					    shdr[i].sh_size;
 				}
 				/* Initialize the per-cpu area. */
 				if (ef->progtab[pb].addr != (void *)mapbase &&

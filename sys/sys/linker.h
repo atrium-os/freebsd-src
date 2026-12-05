@@ -82,6 +82,8 @@ struct linker_file {
     int			id;		/* unique id */
     caddr_t		address;	/* load address */
     size_t		size;		/* size of file */
+    caddr_t		note_build_id_addr; /* mapped .note.gnu.build-id */
+    size_t		note_build_id_size; /* size of .note.gnu.build-id */
     caddr_t		ctors_addr;	/* address of .ctors/.init_array */
     size_t		ctors_size;	/* size of .ctors/.init_array */
     enum {
