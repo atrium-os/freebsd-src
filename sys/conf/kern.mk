@@ -154,6 +154,19 @@ LDFLAGS += -Wl,-zbti-report=error
 .endif
 # TODO: support outline atomics
 CFLAGS += -mno-outline-atomics
+.if defined(KERN_OPTS) && !empty(KERN_OPTS:MKLP)
+_KLP_ENABLED=	1
+.elif exists(opt_global.h)
+_KLP_ENABLED!=	grep -w KLP opt_global.h || true ; echo
+.endif
+.if !empty(_KLP_ENABLED)
+.if empty(CFLAGS:M-fpatchable-function-entry=*)
+CFLAGS += -fpatchable-function-entry=2,0
+.endif
+.if empty(LDFLAGS:M*--build-id*)
+LDFLAGS += -Wl,--build-id=sha1
+.endif
+.endif
 INLINE_LIMIT?=	8000
 .endif
 

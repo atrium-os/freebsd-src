@@ -130,6 +130,12 @@ userret(struct thread *td, struct trapframe *frame)
 	 */
 	sched_userret(td);
 
+#ifdef KLP
+	if (__predict_false(td_ast_pending(td, TDA_KLP) ||
+	    (atomic_load_int(&td->td_flags) & TDF_KLP_PENDING) != 0))
+		klp_userret(td);
+#endif
+
 	/*
 	 * Check for misbehavior.
 	 *
