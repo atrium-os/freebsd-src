@@ -32,6 +32,7 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/kernel.h>
+#include <sys/klp.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
 #ifdef SPARSE_MAPPING
@@ -1028,6 +1029,11 @@ link_elf_load_file(linker_class_t cls, const char* filename,
 	NDFREE_PNBUF(&nd);
 	if (nd.ni_vp->v_type != VREG) {
 		error = ENOEXEC;
+		firstpage = NULL;
+		goto out;
+	}
+	error = kld_check_pinned_vnode(filename, nd.ni_vp);
+	if (error != 0) {
 		firstpage = NULL;
 		goto out;
 	}

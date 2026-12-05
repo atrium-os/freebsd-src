@@ -142,6 +142,21 @@ typedef int (*klp_verify_fn_t)(const uint8_t *elf, size_t elf_len,
 int	klp_register_verifier(klp_verify_fn_t fn);
 int	klp_unregister_verifier(klp_verify_fn_t fn);
 
+/*
+ * In-kernel KLD (.ko) signature verifier callback registered by atrium_ksig.
+ * Returns 0 on success (setting *out_epoch) or an errno on failure.
+ */
+typedef int (*kld_verify_fn_t)(const char *path, const uint8_t *ko_bytes,
+    size_t ko_len, const uint8_t *sig_bytes, size_t sig_len,
+    const uint8_t *ko_build_id, size_t build_id_len,
+    uint64_t min_epoch, uint64_t *out_epoch);
+
+int	kld_register_verifier(kld_verify_fn_t fn);
+int	kld_unregister_verifier(kld_verify_fn_t fn);
+
+struct vnode;
+int	kld_check_pinned_vnode(const char *filename, struct vnode *vp);
+
 #endif /* _KERNEL */
 
 #endif /* !_SYS_KLP_H_ */

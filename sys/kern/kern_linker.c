@@ -41,7 +41,9 @@
 #include <sys/fcntl.h>
 #include <sys/jail.h>
 #include <sys/kernel.h>
+#include <sys/klp.h>
 #include <sys/libkern.h>
+#include <sys/limits.h>
 #include <sys/linker.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
@@ -64,6 +66,8 @@
 #include <net/vnet.h>
 
 #include <security/mac/mac_framework.h>
+
+#include <machine/atomic.h>
 
 #include "linker_if.h"
 
@@ -109,6 +113,25 @@ linker_file_t linker_kernel_file;
 static struct sx kld_sx;	/* kernel linker lock */
 static u_int kld_busy;
 static struct thread *kld_busy_owner;
+
+/* Lock order: kld_sx -> kld_verifier_sx. */
+static struct sx kld_verifier_sx;
+SX_SYSINIT(kld_verifier_sx, &kld_verifier_sx, "kld verifier");
+
+static kld_verify_fn_t kld_verifier;
+static int kld_require_sig = 0;
+static uint64_t kld_min_epoch = 0;
+static uint64_t kld_verifies_ok = 0;
+static uint64_t kld_verifies_fail = 0;
+
+/* Pinned verified vnode state, protected by exclusive kld_sx. */
+static struct vnode *kld_pinned_vp;
+static const char *kld_pinned_path;
+static struct vattr kld_pinned_va;
+static bool kld_pinned_matched;
+
+TUNABLE_INT("kern.kld.require_sig", &kld_require_sig);
+TUNABLE_UINT64("kern.kld.min_epoch", &kld_min_epoch);
 
 /*
  * Load counter used by clients to determine if a linker file has been
@@ -160,6 +183,7 @@ static void
 linker_init(void *arg)
 {
 
+	kld_require_sig = (kld_require_sig != 0) ? 1 : 0;
 	sx_init(&kld_sx, "kernel linker");
 	TAILQ_INIT(&classes);
 	TAILQ_INIT(&linker_files);
@@ -482,16 +506,425 @@ linker_init_kernel_modules(void *dummy __unused)
 SYSINIT(linker_kernel, SI_SUB_KLD, SI_ORDER_ANY, linker_init_kernel_modules,
     NULL);
 
+#define	KLD_MAX_BUILD_ID_LEN	64U
+
+static bool
+kld_enforcement_active(void)
+{
+
+	return (atomic_load_int(&kld_require_sig) != 0 ||
+	    prison0.pr_securelevel > 0);
+}
+
+static bool
+kld_is_preloaded(linker_file_t lf)
+{
+
+	if (lf == NULL)
+		return (false);
+	if (lf->pathname != NULL && preload_search_by_name(lf->pathname) != NULL)
+		return (true);
+	if (lf->filename != NULL && preload_search_by_name(lf->filename) != NULL)
+		return (true);
+	return (false);
+}
+
+static bool
+kld_is_ksig_file(linker_file_t lf)
+{
+	const char *base;
+
+	if (lf == NULL || lf->filename == NULL)
+		return (false);
+	base = linker_basename(lf->filename);
+	return (strcmp(base, "atrium_ksig") == 0 ||
+	    strcmp(base, "atrium_ksig.ko") == 0);
+}
+
+static bool
+kld_is_protected_file(linker_file_t lf)
+{
+	const char *base;
+
+	if (lf == NULL)
+		return (true);
+	if (lf == linker_kernel_file || kld_is_preloaded(lf) ||
+	    kld_is_ksig_file(lf))
+		return (true);
+	if (lf->filename == NULL)
+		return (true);
+	base = linker_basename(lf->filename);
+	if (strcmp(base, "kernel") == 0 ||
+	    strcmp(base, "tessera_fs") == 0 ||
+	    strcmp(base, "tessera_fs.ko") == 0)
+		return (true);
+	return (false);
+}
+
+int
+kld_register_verifier(kld_verify_fn_t fn)
+{
+	int error;
+
+	if (fn == NULL)
+		return (EINVAL);
+	sx_xlock(&kld_verifier_sx);
+	if (kld_verifier != NULL) {
+		error = EBUSY;
+	} else {
+		kld_verifier = fn;
+		error = 0;
+	}
+	sx_xunlock(&kld_verifier_sx);
+	return (error);
+}
+
+int
+kld_unregister_verifier(kld_verify_fn_t fn)
+{
+	int error;
+
+	if (fn == NULL)
+		return (EINVAL);
+	sx_xlock(&kld_verifier_sx);
+	if (kld_verifier == NULL) {
+		error = ENOENT;
+	} else if (kld_verifier != fn) {
+		error = EINVAL;
+	} else if (atomic_load_int(&kld_require_sig) != 0 ||
+	    prison0.pr_securelevel > 0) {
+		error = EBUSY;
+	} else {
+		kld_verifier = NULL;
+		error = 0;
+	}
+	sx_xunlock(&kld_verifier_sx);
+	return (error);
+}
+
+static int
+kld_parse_note_build_id(const uint8_t *buf, size_t len, uint8_t *out_id,
+    size_t *out_len)
+{
+	size_t off;
+
+	off = 0;
+	while (len - off >= sizeof(Elf_Note)) {
+		Elf_Note note;
+		size_t name_off, desc_off, next_off, name_aligned, desc_aligned;
+
+		memcpy(&note, buf + off, sizeof(note));
+		if (note.n_namesz > len - off - sizeof(Elf_Note))
+			return (EINVAL);
+		name_off = off + sizeof(Elf_Note);
+		if ((size_t)note.n_namesz > len - name_off)
+			return (EINVAL);
+		name_aligned = roundup2((size_t)note.n_namesz, 4);
+		if (name_aligned > len - name_off)
+			return (EINVAL);
+		desc_off = name_off + name_aligned;
+
+		if ((size_t)note.n_descsz > len - desc_off)
+			return (EINVAL);
+		desc_aligned = roundup2((size_t)note.n_descsz, 4);
+		if (desc_aligned > len - desc_off)
+			return (EINVAL);
+		next_off = desc_off + desc_aligned;
+
+		if (note.n_type == NT_GNU_BUILD_ID && note.n_namesz == 4 &&
+		    memcmp(buf + name_off, "GNU\0", 4) == 0 &&
+		    (note.n_descsz == 20 || note.n_descsz == 32)) {
+			memcpy(out_id, buf + desc_off, note.n_descsz);
+			*out_len = note.n_descsz;
+			return (0);
+		}
+		off = next_off;
+	}
+	return (ENOENT);
+}
+
+static int
+kld_parse_elf_build_id(const uint8_t *ko_buf, size_t ko_len, uint8_t *out_id,
+    size_t *out_len)
+{
+	Elf_Ehdr eh;
+	uint16_t i;
+
+	if (ko_len < sizeof(eh))
+		return (EINVAL);
+	memcpy(&eh, ko_buf, sizeof(eh));
+	if (!IS_ELF(eh) ||
+	    eh.e_ident[EI_CLASS] != ELF_TARG_CLASS ||
+	    eh.e_ident[EI_DATA] != ELF_TARG_DATA ||
+	    eh.e_ident[EI_VERSION] != EV_CURRENT ||
+	    eh.e_version != EV_CURRENT ||
+	    eh.e_machine != ELF_TARG_MACH)
+		return (EINVAL);
+	if (eh.e_type != ET_DYN && eh.e_type != ET_EXEC && eh.e_type != ET_REL)
+		return (EINVAL);
+
+	if (eh.e_phnum > 0 && eh.e_phentsize == sizeof(Elf_Phdr) &&
+	    eh.e_phoff <= ko_len &&
+	    (uint64_t)eh.e_phnum * sizeof(Elf_Phdr) <= ko_len - eh.e_phoff) {
+		for (i = 0; i < eh.e_phnum; i++) {
+			Elf_Phdr ph;
+
+			memcpy(&ph, ko_buf + eh.e_phoff +
+			    (size_t)i * sizeof(Elf_Phdr), sizeof(ph));
+			if (ph.p_type != PT_NOTE || ph.p_filesz == 0)
+				continue;
+			if (ph.p_offset > ko_len ||
+			    ph.p_filesz > ko_len - ph.p_offset)
+				continue;
+			if (kld_parse_note_build_id(ko_buf + ph.p_offset,
+			    (size_t)ph.p_filesz, out_id, out_len) == 0)
+				return (0);
+		}
+	}
+
+	if (eh.e_shnum > 0 && eh.e_shentsize == sizeof(Elf_Shdr) &&
+	    eh.e_shoff <= ko_len &&
+	    (uint64_t)eh.e_shnum * sizeof(Elf_Shdr) <= ko_len - eh.e_shoff) {
+		for (i = 0; i < eh.e_shnum; i++) {
+			Elf_Shdr sh;
+
+			memcpy(&sh, ko_buf + eh.e_shoff +
+			    (size_t)i * sizeof(Elf_Shdr), sizeof(sh));
+			if (sh.sh_type != SHT_NOTE || sh.sh_size == 0)
+				continue;
+			if (sh.sh_offset > ko_len ||
+			    sh.sh_size > ko_len - sh.sh_offset)
+				continue;
+			if (kld_parse_note_build_id(ko_buf + sh.sh_offset,
+			    (size_t)sh.sh_size, out_id, out_len) == 0)
+				return (0);
+		}
+	}
+
+	return (ENOENT);
+}
+
+static void
+kld_release_pinned_vnode(struct vnode *vp, bool textset, struct thread *td)
+{
+
+	if (vp == NULL)
+		return;
+	if (textset) {
+		vn_lock(vp, LK_SHARED | LK_RETRY);
+		VOP_UNSET_TEXT_CHECKED(vp);
+		VOP_UNLOCK(vp);
+	}
+	vn_close(vp, FREAD, td->td_ucred, td);
+}
+
+static int
+kld_read_bounded_vnode(struct vnode *vp, struct thread *td, size_t max_bytes,
+    struct vattr *va_out, uint8_t **buf_out, size_t *len_out)
+{
+	struct vattr *va;
+	uint8_t *buf;
+	ssize_t resid;
+	size_t len;
+	int error;
+
+	va = malloc(sizeof(*va), M_LINKER, M_WAITOK);
+	error = VOP_GETATTR(vp, va, td->td_ucred);
+	if (error != 0 || va->va_size == 0 || va->va_size > max_bytes) {
+		free(va, M_LINKER);
+		return (EACCES);
+	}
+
+	len = (size_t)va->va_size;
+	buf = malloc(len, M_LINKER, M_WAITOK);
+	error = vn_rdwr(UIO_READ, vp, buf, len, 0, UIO_SYSSPACE,
+	    IO_NODELOCKED, td->td_ucred, NOCRED, &resid, td);
+	if (error != 0 || resid != 0) {
+		free(buf, M_LINKER);
+		free(va, M_LINKER);
+		return (EACCES);
+	}
+	if (va_out != NULL)
+		*va_out = *va;
+	free(va, M_LINKER);
+	*buf_out = buf;
+	*len_out = len;
+	return (0);
+}
+
+static __noinline int
+kld_verify_file(const char *filename, struct vnode **out_vp,
+    struct vattr *out_va, bool *out_textset, uint8_t *out_build_id,
+    size_t *out_build_id_len)
+{
+	struct thread *td = curthread;
+	struct nameidata *nd = NULL;
+	struct vnode *ko_vp = NULL, *sig_vp = NULL;
+	char *sig_path = NULL;
+	uint8_t *ko_buf = NULL, *sig_buf = NULL;
+	size_t ko_len = 0, sig_len = 0, fn_len;
+	uint64_t min_epoch, out_epoch = 0;
+	kld_verify_fn_t fn;
+	bool has_ver, textset = false;
+	int flags, sig_flags, error;
+
+	*out_vp = NULL;
+	*out_textset = false;
+	*out_build_id_len = 0;
+
+	sx_slock(&kld_verifier_sx);
+	has_ver = (kld_verifier != NULL);
+	sx_sunlock(&kld_verifier_sx);
+	if (!has_ver) {
+		atomic_add_64(&kld_verifies_fail, 1);
+		return (EACCES);
+	}
+
+	nd = malloc(sizeof(*nd), M_LINKER, M_WAITOK);
+	NDINIT(nd, LOOKUP, FOLLOW, UIO_SYSSPACE, filename);
+	flags = FREAD;
+	error = vn_open(nd, &flags, 0, NULL);
+	if (error != 0) {
+		free(nd, M_LINKER);
+		if (error != ENOENT)
+			atomic_add_64(&kld_verifies_fail, 1);
+		return (error);
+	}
+	NDFREE_PNBUF(nd);
+	ko_vp = nd->ni_vp;
+
+	if (ko_vp->v_type != VREG) {
+		VOP_UNLOCK(ko_vp);
+		error = EACCES;
+		goto fail;
+	}
+
+	if (VOP_SET_TEXT(ko_vp) != 0) {
+		VOP_UNLOCK(ko_vp);
+		error = EACCES;
+		goto fail;
+	}
+	textset = true;
+
+	error = kld_read_bounded_vnode(ko_vp, td, KLP_MAX_ELF_SIZE, out_va,
+	    &ko_buf, &ko_len);
+	VOP_UNLOCK(ko_vp);
+	if (error != 0)
+		goto fail;
+
+	fn_len = strlen(filename);
+	if (fn_len == 0 || fn_len > MAXPATHLEN - 5) {
+		error = EACCES;
+		goto fail;
+	}
+	sig_path = malloc(fn_len + 5, M_LINKER, M_WAITOK);
+	snprintf(sig_path, fn_len + 5, "%s.sig", filename);
+
+	NDINIT(nd, LOOKUP, FOLLOW, UIO_SYSSPACE, sig_path);
+	sig_flags = FREAD;
+	error = vn_open(nd, &sig_flags, 0, NULL);
+	if (error != 0) {
+		error = EACCES;
+		goto fail;
+	}
+	NDFREE_PNBUF(nd);
+	sig_vp = nd->ni_vp;
+	if (sig_vp->v_type != VREG) {
+		VOP_UNLOCK(sig_vp);
+		vn_close(sig_vp, FREAD, td->td_ucred, td);
+		error = EACCES;
+		goto fail;
+	}
+	error = kld_read_bounded_vnode(sig_vp, td, KLP_MAX_SIG_SIZE, NULL,
+	    &sig_buf, &sig_len);
+	VOP_UNLOCK(sig_vp);
+	vn_close(sig_vp, FREAD, td->td_ucred, td);
+	if (error != 0)
+		goto fail;
+
+	if (kld_parse_elf_build_id(ko_buf, ko_len, out_build_id,
+	    out_build_id_len) != 0) {
+		error = EACCES;
+		goto fail;
+	}
+
+	sx_slock(&kld_verifier_sx);
+	fn = kld_verifier;
+	if (fn == NULL) {
+		sx_sunlock(&kld_verifier_sx);
+		error = EACCES;
+		goto fail;
+	}
+	min_epoch = atomic_load_64(&kld_min_epoch);
+	error = fn(filename, ko_buf, ko_len, sig_buf, sig_len, out_build_id,
+	    *out_build_id_len, min_epoch, &out_epoch);
+	sx_sunlock(&kld_verifier_sx);
+	if (error != 0) {
+		error = EACCES;
+		goto fail;
+	}
+
+	free(nd, M_LINKER);
+	free(sig_buf, M_LINKER);
+	free(ko_buf, M_LINKER);
+	free(sig_path, M_LINKER);
+	*out_vp = ko_vp;
+	*out_textset = textset;
+	return (0);
+
+fail:
+	free(nd, M_LINKER);
+	free(sig_buf, M_LINKER);
+	free(ko_buf, M_LINKER);
+	free(sig_path, M_LINKER);
+	kld_release_pinned_vnode(ko_vp, textset, td);
+	atomic_add_64(&kld_verifies_fail, 1);
+	return (error);
+}
+
+int
+kld_check_pinned_vnode(const char *filename, struct vnode *vp)
+{
+	struct vattr *va;
+	int error;
+
+	sx_assert(&kld_sx, SA_XLOCKED);
+	if (kld_pinned_vp == NULL) {
+		if (kld_enforcement_active())
+			return (EACCES);
+		return (0);
+	}
+	if (filename == NULL || kld_pinned_path == NULL ||
+	    strcmp(filename, kld_pinned_path) != 0 || vp != kld_pinned_vp)
+		return (EACCES);
+
+	va = malloc(sizeof(*va), M_LINKER, M_WAITOK);
+	error = VOP_GETATTR(vp, va, curthread->td_ucred);
+	if (error != 0 ||
+	    va->va_fsid != kld_pinned_va.va_fsid ||
+	    va->va_fileid != kld_pinned_va.va_fileid ||
+	    va->va_gen != kld_pinned_va.va_gen ||
+	    va->va_size != kld_pinned_va.va_size) {
+		free(va, M_LINKER);
+		return (EACCES);
+	}
+	free(va, M_LINKER);
+	kld_pinned_matched = true;
+	return (0);
+}
+
 static int
 linker_load_file(const char *filename, linker_file_t *result)
 {
 	linker_class_t lc;
 	linker_file_t lf;
+	struct vnode *ko_vp = NULL, *prev_vp = NULL;
+	struct vattr *ko_va = NULL, *prev_va = NULL;
+	const char *prev_path = NULL;
+	uint8_t ko_build_id[KLD_MAX_BUILD_ID_LEN];
+	size_t ko_build_id_len = 0;
+	bool ko_textset = false, prev_matched = false, have_pin = false;
 	int foundfile, error, modules;
-
-	/* Refuse to load modules if securelevel raised */
-	if (prison0.pr_securelevel > 0)
-		return (EPERM);
 
 	sx_assert(&kld_sx, SA_XLOCKED);
 	lf = linker_find_file_by_name(filename);
@@ -501,6 +934,28 @@ linker_load_file(const char *filename, linker_file_t *result)
 		*result = lf;
 		lf->refs++;
 		return (0);
+	}
+	if (kld_enforcement_active()) {
+		ko_va = malloc(sizeof(*ko_va), M_LINKER, M_WAITOK);
+		error = kld_verify_file(filename, &ko_vp, ko_va, &ko_textset,
+		    ko_build_id, &ko_build_id_len);
+		if (error != 0) {
+			free(ko_va, M_LINKER);
+			return (error);
+		}
+		prev_va = malloc(sizeof(*prev_va), M_LINKER, M_WAITOK);
+		prev_vp = kld_pinned_vp;
+		prev_path = kld_pinned_path;
+		*prev_va = kld_pinned_va;
+		prev_matched = kld_pinned_matched;
+
+		kld_pinned_vp = ko_vp;
+		kld_pinned_path = filename;
+		kld_pinned_va = *ko_va;
+		kld_pinned_matched = false;
+		have_pin = true;
+		free(ko_va, M_LINKER);
+		ko_va = NULL;
 	}
 	foundfile = 0;
 	error = 0;
@@ -514,6 +969,16 @@ linker_load_file(const char *filename, linker_file_t *result)
 		KLD_DPF(FILE, ("linker_load_file: trying to load %s\n",
 		    filename));
 		error = LINKER_LOAD_FILE(lc, filename, &lf);
+		if (have_pin && error == EACCES) {
+			kld_pinned_vp = prev_vp;
+			kld_pinned_path = prev_path;
+			kld_pinned_va = *prev_va;
+			kld_pinned_matched = prev_matched;
+			free(prev_va, M_LINKER);
+			kld_release_pinned_vnode(ko_vp, ko_textset, curthread);
+			atomic_add_64(&kld_verifies_fail, 1);
+			return (EACCES);
+		}
 		/*
 		 * If we got something other than ENOENT, then it exists but
 		 * we cannot load it for some other reason.
@@ -524,6 +989,42 @@ linker_load_file(const char *filename, linker_file_t *result)
 				break;
 		}
 		if (lf) {
+			if (have_pin) {
+				bool matched = kld_pinned_matched;
+				uint8_t loaded_bid[KLD_MAX_BUILD_ID_LEN];
+				size_t loaded_bid_len = 0;
+
+				kld_pinned_vp = prev_vp;
+				kld_pinned_path = prev_path;
+				kld_pinned_va = *prev_va;
+				kld_pinned_matched = prev_matched;
+				free(prev_va, M_LINKER);
+				prev_va = NULL;
+				have_pin = false;
+
+				if (matched && lf->note_build_id_addr != NULL &&
+				    lf->note_build_id_size > 0) {
+					if (kld_parse_note_build_id(
+					    (const uint8_t *)
+					    lf->note_build_id_addr,
+					    lf->note_build_id_size, loaded_bid,
+					    &loaded_bid_len) != 0 ||
+					    loaded_bid_len != ko_build_id_len ||
+					    memcmp(loaded_bid, ko_build_id,
+					    ko_build_id_len) != 0)
+						matched = false;
+				}
+				kld_release_pinned_vnode(ko_vp, ko_textset,
+				    curthread);
+				ko_vp = NULL;
+				if (!matched) {
+					linker_file_unload(lf,
+					    LINKER_UNLOAD_FORCE);
+					atomic_add_64(&kld_verifies_fail, 1);
+					return (EACCES);
+				}
+				atomic_add_64(&kld_verifies_ok, 1);
+			}
 			error = linker_file_register_modules(lf);
 			if (error == EEXIST) {
 				linker_file_unload(lf, LINKER_UNLOAD_FORCE);
@@ -557,6 +1058,14 @@ linker_load_file(const char *filename, linker_file_t *result)
 			*result = lf;
 			return (0);
 		}
+	}
+	if (have_pin) {
+		kld_pinned_vp = prev_vp;
+		kld_pinned_path = prev_path;
+		kld_pinned_va = *prev_va;
+		kld_pinned_matched = prev_matched;
+		free(prev_va, M_LINKER);
+		kld_release_pinned_vnode(ko_vp, ko_textset, curthread);
 	}
 	/*
 	 * Less than ideal, but tells the user whether it failed to load or
@@ -725,10 +1234,6 @@ linker_file_unload(linker_file_t file, int flags)
 	struct common_symbol *cp;
 	int error, i;
 
-	/* Refuse to unload modules if securelevel raised. */
-	if (prison0.pr_securelevel > 0)
-		return (EPERM);
-
 	sx_assert(&kld_sx, SA_XLOCKED);
 	KLD_DPF(FILE, ("linker_file_unload: lf->refs=%d\n", file->refs));
 
@@ -737,6 +1242,19 @@ linker_file_unload(linker_file_t file, int flags)
 		file->refs--;
 		return (0);
 	}
+
+	/*
+	 * At securelevel > 0, allow unloading only non-preloaded hot-swappable
+	 * leaf kmods when kern.kld.require_sig == 1 && securelevel <= 1, and
+	 * never unload protected base files ("kernel", "tessera_fs",
+	 * "atrium_ksig").
+	 */
+	if ((file->flags & LINKER_FILE_LINKED) != 0 &&
+	    prison0.pr_securelevel > 0 &&
+	    (prison0.pr_securelevel > 1 ||
+	    atomic_load_int(&kld_require_sig) == 0 ||
+	    kld_is_protected_file(file)))
+		return (EPERM);
 
 	/* Give eventhandlers a chance to prevent the unload. */
 	error = 0;
@@ -1242,7 +1760,8 @@ kern_kldload(struct thread *td, const char *file, int *fileid)
 	linker_file_t lf;
 	int error;
 
-	if ((error = securelevel_gt(td->td_ucred, 0)) != 0)
+	if (td->td_ucred->cr_prison != &prison0 &&
+	    (error = securelevel_gt(td->td_ucred, 0)) != 0)
 		return (error);
 
 	if ((error = priv_check(td, PRIV_KLD_LOAD)) != 0)
@@ -1310,8 +1829,14 @@ kern_kldunload(struct thread *td, int fileid, int flags)
 	linker_file_t lf;
 	int error = 0;
 
-	if ((error = securelevel_gt(td->td_ucred, 0)) != 0)
+	if (td->td_ucred->cr_prison != &prison0 &&
+	    (error = securelevel_gt(td->td_ucred, 0)) != 0)
 		return (error);
+
+	if (prison0.pr_securelevel > 1 ||
+	    (prison0.pr_securelevel > 0 &&
+	    atomic_load_int(&kld_require_sig) == 0))
+		return (EPERM);
 
 	if ((error = priv_check(td, PRIV_KLD_UNLOAD)) != 0)
 		return (error);
@@ -1327,7 +1852,12 @@ kern_kldunload(struct thread *td, int fileid, int flags)
 	if (lf) {
 		KLD_DPF(FILE, ("kldunload: lf->userrefs=%d\n", lf->userrefs));
 
-		if (lf->userrefs == 0) {
+		if (prison0.pr_securelevel > 0 && kld_is_protected_file(lf)) {
+			error = EPERM;
+		} else if (atomic_load_int(&kld_require_sig) != 0 &&
+		    kld_is_ksig_file(lf)) {
+			error = EBUSY;
+		} else if (lf->userrefs == 0) {
 			/*
 			 * XXX: maybe LINKER_UNLOAD_FORCE should override ?
 			 */
@@ -2471,3 +3001,97 @@ SYSCTL_PROC(_kern, OID_AUTO, function_list,
     CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_MPSAFE, NULL, 0,
     sysctl_kern_function_list, "",
     "kernel function list");
+
+SYSCTL_NODE(_kern, OID_AUTO, kld, CTLFLAG_RD | CTLFLAG_MPSAFE, 0,
+    "Kernel linker signature verification");
+
+static int
+sysctl_kld_require_sig(SYSCTL_HANDLER_ARGS)
+{
+	int cur, val, error;
+
+	cur = atomic_load_int(&kld_require_sig);
+	val = cur;
+	error = sysctl_handle_int(oidp, &val, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	if ((error = securelevel_gt(req->td->td_ucred, 0)) != 0)
+		return (error);
+	val = (val != 0) ? 1 : 0;
+	for (;;) {
+		cur = atomic_load_int(&kld_require_sig);
+		if (cur != 0 && val == 0 && prison0.pr_securelevel > 0)
+			return (EPERM);
+		if (atomic_fcmpset_int(&kld_require_sig, &cur, val))
+			break;
+	}
+	return (0);
+}
+
+static int
+sysctl_kld_min_epoch(SYSCTL_HANDLER_ARGS)
+{
+	uint64_t cur, val;
+	int error;
+
+	cur = atomic_load_64(&kld_min_epoch);
+	val = cur;
+	error = sysctl_handle_64(oidp, &val, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	if ((error = securelevel_gt(req->td->td_ucred, 0)) != 0)
+		return (error);
+	for (;;) {
+		cur = atomic_load_64(&kld_min_epoch);
+		if (val < cur)
+			return (EPERM);
+		if (atomic_fcmpset_64(&kld_min_epoch, &cur, val))
+			break;
+	}
+	return (0);
+}
+
+static int
+sysctl_kld_verifier_registered(SYSCTL_HANDLER_ARGS)
+{
+	uint32_t val;
+
+	sx_slock(&kld_verifier_sx);
+	val = (kld_verifier != NULL) ? 1U : 0U;
+	sx_sunlock(&kld_verifier_sx);
+	return (sysctl_handle_32(oidp, &val, 0, req));
+}
+
+static int
+sysctl_kld_u64_stat(SYSCTL_HANDLER_ARGS)
+{
+	uint64_t val;
+
+	val = atomic_load_64((volatile uint64_t *)arg1);
+	return (sysctl_handle_64(oidp, &val, 0, req));
+}
+
+SYSCTL_PROC(_kern_kld, OID_AUTO, require_sig,
+    CTLTYPE_INT | CTLFLAG_RWTUN | CTLFLAG_SECURE | CTLFLAG_MPSAFE, NULL, 0,
+    sysctl_kld_require_sig, "I",
+    "Require valid boot-key signature on kldload");
+
+SYSCTL_PROC(_kern_kld, OID_AUTO, min_epoch,
+    CTLTYPE_U64 | CTLFLAG_RWTUN | CTLFLAG_SECURE | CTLFLAG_MPSAFE, NULL, 0,
+    sysctl_kld_min_epoch, "QU",
+    "Minimum accepted KMOD signature epoch");
+
+SYSCTL_PROC(_kern_kld, OID_AUTO, verifier_registered,
+    CTLTYPE_U32 | CTLFLAG_RD | CTLFLAG_MPSAFE, NULL, 0,
+    sysctl_kld_verifier_registered, "IU",
+    "Whether an in-kernel KLD signature verifier is registered");
+
+SYSCTL_PROC(_kern_kld, OID_AUTO, verifies_ok,
+    CTLTYPE_U64 | CTLFLAG_RD | CTLFLAG_MPSAFE, &kld_verifies_ok, 0,
+    sysctl_kld_u64_stat, "QU",
+    "Successful KLD signature verifications");
+
+SYSCTL_PROC(_kern_kld, OID_AUTO, verifies_fail,
+    CTLTYPE_U64 | CTLFLAG_RD | CTLFLAG_MPSAFE, &kld_verifies_fail, 0,
+    sysctl_kld_u64_stat, "QU",
+    "Failed KLD signature verifications");
