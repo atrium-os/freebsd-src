@@ -33,6 +33,7 @@
 #include <sys/systm.h>
 #include <sys/fcntl.h>
 #include <sys/kernel.h>
+#include <sys/klp.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
 #include <sys/linker.h>
@@ -819,6 +820,9 @@ link_elf_load_file(linker_class_t cls, const char *filename,
 		error = ENOEXEC;
 		goto out;
 	}
+	error = kld_check_pinned_vnode(filename, nd->ni_vp);
+	if (error != 0)
+		goto out;
 #ifdef MAC
 	error = mac_kld_check_load(td->td_ucred, nd->ni_vp);
 	if (error) {
