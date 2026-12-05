@@ -19,6 +19,19 @@
 static EFI_GUID tcg2_guid = EFI_TCG2_PROTOCOL_GUID;
 static bool pcr9_measured = false;
 
+_Static_assert(sizeof(EFI_TCG2_VERSION) == 2,
+    "EFI_TCG2_VERSION must be 2 bytes");
+_Static_assert(sizeof(EFI_TCG2_BOOT_SERVICE_CAPABILITY) == 36,
+    "EFI_TCG2_BOOT_SERVICE_CAPABILITY must match EDK2 36-byte layout");
+_Static_assert(sizeof(EFI_TCG2_EVENT_HEADER) == 14,
+    "EFI_TCG2_EVENT_HEADER must match packed 14-byte layout");
+_Static_assert(offsetof(EFI_TCG2_EVENT, Header) == 4,
+    "EFI_TCG2_EVENT.Header must sit at offset 4");
+_Static_assert(offsetof(EFI_TCG2_EVENT, Event) == 18,
+    "EFI_TCG2_EVENT.Event must sit at offset 18");
+_Static_assert(sizeof(EFI_TCG2_PROTOCOL) == 7 * sizeof(void *),
+    "EFI_TCG2_PROTOCOL must contain 7 method pointers");
+
 static EFI_TCG2_PROTOCOL *
 efi_tpm_locate(void)
 {

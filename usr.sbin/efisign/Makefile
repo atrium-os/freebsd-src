@@ -1,7 +1,7 @@
 PACKAGE=	efi-tools
 
 PROG=	efisign
-SRCS=	efisign.c child.c pe.c
+SRCS=	efisign.c child.c pe.c pkcs11.c
 MAN=	efisign.8
 
 # Compatibility links

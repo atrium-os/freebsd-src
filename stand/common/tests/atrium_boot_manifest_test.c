@@ -9,11 +9,27 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "atrium_boot_manifest.h"
+
+/* Minimal UEFI scalar shims so host tests directly verify Protocol/Tcg2.h. */
+typedef uint8_t UINT8;
+typedef uint16_t UINT16;
+typedef uint32_t UINT32;
+typedef uint64_t UINT64;
+typedef uint8_t BOOLEAN;
+typedef void VOID;
+typedef uintptr_t EFI_STATUS;
+typedef uint64_t EFI_PHYSICAL_ADDRESS;
+#define EFIAPI
+#define IN
+#define OUT
+#include "../../efi/include/Protocol/Tcg2.h"
 
 static const char TEST_ROOT_TOML[] =
 	"schema = \"atrium-catalog-root/1\"\n"
@@ -508,6 +524,49 @@ test_root_toml_adversarial(void)
 	tests_run++;
 }
 
+static void
+test_tcg2_abi_layout(void)
+{
+	struct atrium_boot_manifest m;
+	const char *slot_a_manifest =
+		"atrium-boot-manifest/1\n"
+		"release 16.0-ATRIUM-slotA\n"
+		"file /boot/kernel.A/kernel "
+		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"
+		"file /boot/kernel.A/tessera_fs.ko "
+		"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n";
+
+	_Static_assert(sizeof(EFI_TCG2_VERSION) == 2,
+	    "EFI_TCG2_VERSION size mismatch");
+	_Static_assert(sizeof(EFI_TCG2_BOOT_SERVICE_CAPABILITY) == 36,
+	    "EFI_TCG2_BOOT_SERVICE_CAPABILITY size mismatch");
+	_Static_assert(sizeof(EFI_TCG2_EVENT_HEADER) == 14,
+	    "EFI_TCG2_EVENT_HEADER size mismatch");
+	_Static_assert(offsetof(EFI_TCG2_EVENT, Header) == 4,
+	    "EFI_TCG2_EVENT.Header offset mismatch");
+	_Static_assert(offsetof(EFI_TCG2_EVENT, Event) == 18,
+	    "EFI_TCG2_EVENT.Event offset mismatch");
+	_Static_assert(sizeof(EFI_TCG2_PROTOCOL) == 7 * sizeof(void *),
+	    "EFI_TCG2_PROTOCOL size mismatch");
+
+	assert(sizeof(EFI_TCG2_BOOT_SERVICE_CAPABILITY) == 36);
+	assert(offsetof(EFI_TCG2_BOOT_SERVICE_CAPABILITY, TPMPresentFlag) == 16);
+	assert(offsetof(EFI_TCG2_BOOT_SERVICE_CAPABILITY, MaxCommandSize) == 18);
+	assert(offsetof(EFI_TCG2_BOOT_SERVICE_CAPABILITY, ActivePcrBanks) == 32);
+	assert(sizeof(EFI_TCG2_EVENT_HEADER) == 14);
+	assert(offsetof(EFI_TCG2_EVENT, Header) == 4);
+	assert(offsetof(EFI_TCG2_EVENT, Event) == 18);
+	assert(EV_IPL == 0x0000000DU);
+	assert(ATRIUM_TCG2_PCR9_INDEX == 9U);
+
+	/* Verify A/B slot kernel path (/boot/kernel.A/kernel) parses cleanly. */
+	assert(atrium_boot_manifest_parse(&m, slot_a_manifest,
+	    strlen(slot_a_manifest)) == 0);
+	assert(strcmp(m.release, "16.0-ATRIUM-slotA") == 0);
+	assert(m.num_files == 2);
+	tests_run++;
+}
+
 int
 main(void)
 {
@@ -518,6 +577,7 @@ main(void)
 	test_forbidden_and_unlisted_tunables_refused();
 	test_bounds_and_canonical_order();
 	test_root_toml_adversarial();
+	test_tcg2_abi_layout();
 	printf("atrium_boot_manifest_test: %d/%d test suites passed\n",
 	    tests_run, tests_run);
 	return (0);

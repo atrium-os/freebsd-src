@@ -1971,6 +1971,12 @@ atrium_boot_on_file_load(const char *filename)
 				return (EAUTH);
 			}
 			abm_state = ABM_UNMANIFESTED;
+			setenv("atrium.boot.manifest_verified", "0", 1);
+			unsetenv("atrium.boot.release");
+			unsetenv("atrium.boot.signer");
+#ifdef EFI
+			efi_tpm_mark_unmeasured();
+#endif
 			return (0);
 		}
 	}
@@ -2062,6 +2068,12 @@ atrium_boot_pre_exec_check(void)
 			mark_boot_failed("require_manifest=1 before kernel exec");
 			return (EAUTH);
 		}
+		setenv("atrium.boot.manifest_verified", "0", 1);
+		unsetenv("atrium.boot.release");
+		unsetenv("atrium.boot.signer");
+#ifdef EFI
+		efi_tpm_mark_unmeasured();
+#endif
 		return (0);
 	}
 
