@@ -1514,6 +1514,8 @@ atrium_boot_env_var_allowed(const struct atrium_boot_manifest *m,
 		"atrium.boot.release",
 		"atrium.boot.require_manifest",
 		"atrium.boot.signer",
+		"atrium.efi.secure_boot",
+		"atrium.efi.setup_mode",
 		"atrium.tpm.pcr9_measured",
 	};
 	size_t i, vlen;
@@ -1567,6 +1569,77 @@ atrium_boot_env_var_allowed(const struct atrium_boot_manifest *m,
 	return (false);
 }
 
+static uint32_t
+read_le32_unaligned(const uint8_t *p)
+{
+	return ((uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+	    ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24));
+}
+
+int
+atrium_boot_dbx_esl_contains_sha256(const uint8_t *esl_buf, size_t esl_len,
+    const uint8_t sha256[ATRIUM_BOOT_SHA256_LEN], bool *out_found)
+{
+	/* EFI_CERT_SHA256_GUID: {c1c41626, 504c, 4092, {ac,a9,41,f9,36,93,43,28}} */
+	static const uint8_t sha256_list_guid[16] = {
+		0x26, 0x16, 0xc4, 0xc1, 0x4c, 0x50, 0x92, 0x40,
+		0xac, 0xa9, 0x41, 0xf9, 0x36, 0x93, 0x43, 0x28,
+	};
+	size_t off = 0;
+
+	if (sha256 == NULL || out_found == NULL)
+		return (EINVAL);
+
+	*out_found = false;
+	if (esl_len == 0)
+		return (0);
+	if (esl_buf == NULL || esl_len > ATRIUM_BOOT_MAX_DBX_BYTES)
+		return (EINVAL);
+
+	while (off < esl_len) {
+		const uint8_t *hdr = esl_buf + off;
+		uint32_t list_size, hdr_size, sig_size, sig_area_len;
+
+		if (esl_len - off < 28U)
+			return (EINVAL);
+
+		list_size = read_le32_unaligned(hdr + 16);
+		hdr_size = read_le32_unaligned(hdr + 20);
+		sig_size = read_le32_unaligned(hdr + 24);
+
+		if (list_size < 28U || (size_t)list_size > esl_len - off)
+			return (EINVAL);
+		if (hdr_size > list_size - 28U)
+			return (EINVAL);
+
+		sig_area_len = list_size - 28U - hdr_size;
+		if (ct_eq_bytes(hdr, sha256_list_guid, sizeof(sha256_list_guid))) {
+			size_t pos;
+
+			if (hdr_size != 0U || sig_size != 16U + ATRIUM_BOOT_SHA256_LEN ||
+			    (sig_area_len % sig_size) != 0U)
+				return (EINVAL);
+
+			for (pos = 0; pos < (size_t)sig_area_len; pos += sig_size) {
+				const uint8_t *entry = hdr + 28U + pos;
+				if (ct_eq_bytes(entry + 16U, sha256,
+				    ATRIUM_BOOT_SHA256_LEN)) {
+					*out_found = true;
+					return (0);
+				}
+			}
+		} else {
+			if (sig_area_len != 0U &&
+			    (sig_size < 16U || (sig_area_len % sig_size) != 0U))
+				return (EINVAL);
+		}
+
+		off += (size_t)list_size;
+	}
+
+	return (0);
+}
+
 #ifdef _STANDALONE
 
 enum atrium_boot_state {
@@ -1593,6 +1666,10 @@ env_truthy(const char *val)
 bool
 atrium_boot_require_manifest_set(void)
 {
+#ifdef EFI
+	if (efi_atrium_secure_boot_enforced())
+		return (true);
+#endif
 	return (env_truthy(getenv("atrium.boot.require_manifest")));
 }
 
@@ -1835,6 +1912,9 @@ atrium_boot_init(void)
 
 	if (abm_state == ABM_ACTIVE)
 		return (0);
+#ifdef EFI
+	efi_atrium_secure_boot_init();
+#endif
 	if (abm_state == ABM_FAILED)
 		return (EAUTH);
 
@@ -1843,6 +1923,7 @@ atrium_boot_init(void)
 	unsetenv("atrium.boot.release");
 	unsetenv("atrium.boot.signer");
 #ifdef EFI
+	efi_atrium_secure_boot_init();
 	efi_tpm_mark_unmeasured();
 #endif
 
@@ -1924,6 +2005,22 @@ hash_and_verify_file(const char *filename)
 		    rel);
 		return (EAUTH);
 	}
+#ifdef EFI
+	{
+		bool revoked = false;
+		err = efi_atrium_dbx_forbids_sha256(digest, &revoked);
+		if (err != 0) {
+			printf("atrium-boot: UEFI dbx verification error (%d) for '%s'\n",
+			    err, rel);
+			return (EAUTH);
+		}
+		if (revoked) {
+			printf("atrium-boot: FAIL-CLOSED: '%s' SHA-256 revoked by UEFI dbx\n",
+			    rel);
+			return (EAUTH);
+		}
+	}
+#endif
 	return (0);
 }
 
@@ -1933,6 +2030,9 @@ atrium_boot_on_file_load(const char *filename)
 	if (filename == NULL)
 		return (EINVAL);
 
+#ifdef EFI
+	efi_atrium_secure_boot_init();
+#endif
 	if (abm_state == ABM_FAILED)
 		return (EAUTH);
 
@@ -2060,6 +2160,9 @@ atrium_boot_pre_exec_check(void)
 {
 	struct preloaded_file *fp;
 
+#ifdef EFI
+	efi_atrium_secure_boot_init();
+#endif
 	if (abm_state == ABM_FAILED)
 		return (EAUTH);
 

@@ -33,6 +33,7 @@
 #define	ATRIUM_BOOT_KEY_ID_HEX_LEN	64U
 #define	ATRIUM_BOOT_P256_PUBKEY_LEN	65U
 #define	ATRIUM_BOOT_MAX_FILE_BYTES	(256U * 1024U * 1024U)
+#define	ATRIUM_BOOT_MAX_DBX_BYTES	(256U * 1024U)
 
 struct atrium_boot_file {
 	char	path[ATRIUM_BOOT_MAX_PATH_LEN + 1];
@@ -84,12 +85,21 @@ int	atrium_boot_manifest_check_tunable(
 	    const char *value);
 bool	atrium_boot_env_var_allowed(const struct atrium_boot_manifest *m,
 	    const char *name, const char *value);
+int	atrium_boot_dbx_esl_contains_sha256(const uint8_t *esl_buf,
+	    size_t esl_len, const uint8_t sha256[ATRIUM_BOOT_SHA256_LEN],
+	    bool *out_found);
 
 #ifdef _STANDALONE
 /* EFI TCG2 measured boot hooks (stand/efi/libefi/efi_tpm.c). */
 bool	efi_tpm_is_present(void);
 void	efi_tpm_mark_unmeasured(void);
 int	efi_tpm_measure_pcr9(const void *data, size_t len, const char *desc);
+
+/* EFI Secure Boot status & dbx revocation hooks (stand/efi/libefi/efi_secureboot.c). */
+void	efi_atrium_secure_boot_init(void);
+bool	efi_atrium_secure_boot_enforced(void);
+int	efi_atrium_dbx_forbids_sha256(
+	    const uint8_t sha256[ATRIUM_BOOT_SHA256_LEN], bool *out_revoked);
 
 /* Loader runtime integration hooks. */
 int	atrium_boot_init(void);

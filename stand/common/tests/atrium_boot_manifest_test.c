@@ -567,6 +567,78 @@ test_tcg2_abi_layout(void)
 	tests_run++;
 }
 
+static void
+put_le32(uint8_t *p, uint32_t v)
+{
+	p[0] = (uint8_t)(v & 0xffU);
+	p[1] = (uint8_t)((v >> 8) & 0xffU);
+	p[2] = (uint8_t)((v >> 16) & 0xffU);
+	p[3] = (uint8_t)((v >> 24) & 0xffU);
+}
+
+static void
+test_dbx_esl_sha256(void)
+{
+	static const uint8_t sha256_guid[16] = {
+		0x26, 0x16, 0xc4, 0xc1, 0x4c, 0x50, 0x92, 0x40,
+		0xac, 0xa9, 0x41, 0xf9, 0x36, 0x93, 0x43, 0x28,
+	};
+	static const uint8_t x509_guid[16] = {
+		0xa1, 0x59, 0xc0, 0xa5, 0xe4, 0x94, 0xa7, 0x4a,
+		0x87, 0xb5, 0xab, 0x15, 0x5c, 0x2b, 0xf0, 0x72,
+	};
+	uint8_t target[ATRIUM_BOOT_SHA256_LEN];
+	uint8_t other[ATRIUM_BOOT_SHA256_LEN];
+	uint8_t esl[256];
+	bool found = true;
+
+	memset(target, 0x5a, sizeof(target));
+	memset(other, 0x3c, sizeof(other));
+
+	/* Empty dbx cleanly reports not found. */
+	assert(atrium_boot_dbx_esl_contains_sha256(esl, 0, target, &found) == 0);
+	assert(!found);
+
+	/* Multi-list ESL: X.509 list (skipped) followed by 2-entry SHA-256 list. */
+	memset(esl, 0, sizeof(esl));
+	/* List 0: X.509 list of total size 48 (28 header + 20 payload), sig_size = 20. */
+	memcpy(esl, x509_guid, 16);
+	put_le32(esl + 16, 48U);
+	put_le32(esl + 20, 0U);
+	put_le32(esl + 24, 20U);
+	/* List 1 at off=48: SHA-256 list of 2 entries (28 + 2 * 48 = 124). */
+	memcpy(esl + 48, sha256_guid, 16);
+	put_le32(esl + 48 + 16, 124U);
+	put_le32(esl + 48 + 20, 0U);
+	put_le32(esl + 48 + 24, 48U);
+	memcpy(esl + 48 + 28 + 16, other, 32);
+	memcpy(esl + 48 + 28 + 48 + 16, target, 32);
+
+	found = false;
+	assert(atrium_boot_dbx_esl_contains_sha256(esl, 48 + 124, target, &found) == 0);
+	assert(found);
+
+	memset(other, 0x7e, sizeof(other));
+	assert(atrium_boot_dbx_esl_contains_sha256(esl, 48 + 124, other, &found) == 0);
+	assert(!found);
+
+	/* Truncated / malformed headers fail closed with EINVAL. */
+	assert(atrium_boot_dbx_esl_contains_sha256(esl, 48 + 100, target, &found) == EINVAL);
+	assert(atrium_boot_dbx_esl_contains_sha256(esl, 12, target, &found) == EINVAL);
+
+	/* Bad SHA-256 SignatureHeaderSize or SignatureSize fails closed. */
+	put_le32(esl + 48 + 20, 4U);
+	assert(atrium_boot_dbx_esl_contains_sha256(esl, 48 + 124, target, &found) == EINVAL);
+	put_le32(esl + 48 + 20, 0U);
+	put_le32(esl + 48 + 24, 49U);
+	assert(atrium_boot_dbx_esl_contains_sha256(esl, 48 + 124, target, &found) == EINVAL);
+
+	/* Oversized dbx payload fails closed. */
+	assert(atrium_boot_dbx_esl_contains_sha256(esl, ATRIUM_BOOT_MAX_DBX_BYTES + 1,
+	    target, &found) == EINVAL);
+	tests_run++;
+}
+
 int
 main(void)
 {
@@ -578,6 +650,7 @@ main(void)
 	test_bounds_and_canonical_order();
 	test_root_toml_adversarial();
 	test_tcg2_abi_layout();
+	test_dbx_esl_sha256();
 	printf("atrium_boot_manifest_test: %d/%d test suites passed\n",
 	    tests_run, tests_run);
 	return (0);

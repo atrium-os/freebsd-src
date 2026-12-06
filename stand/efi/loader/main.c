@@ -1670,6 +1670,7 @@ main(int argc, CHAR16 *argv[])
 			return (EFI_NOT_FOUND);
 
 #ifdef ATRIUM_BOOT_MANIFEST
+	efi_atrium_secure_boot_init();
 	if (atrium_boot_init() != 0 && atrium_boot_failed()) {
 		printf("Atrium boot manifest verification failed; halting boot.\n");
 		return (EFI_SECURITY_VIOLATION);
