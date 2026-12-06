@@ -1401,6 +1401,8 @@ int
 atrium_boot_manifest_check_file_hash(const struct atrium_boot_manifest *m,
     const char *path, const uint8_t actual_sha256[ATRIUM_BOOT_SHA256_LEN])
 {
+	char slot_canon[ATRIUM_BOOT_MAX_PATH_LEN + 1];
+	const char *canon = NULL;
 	size_t i, plen;
 
 	if (m == NULL || path == NULL || actual_sha256 == NULL)
@@ -1416,6 +1418,32 @@ atrium_boot_manifest_check_file_hash(const struct atrium_boot_manifest *m,
 			    ATRIUM_BOOT_SHA256_LEN))
 				return (0);
 			return (EAUTH);
+		}
+	}
+
+	/*
+	 * A/B slot bundles sign files under canonical `/boot/kernel/...` and are
+	 * staged into `/boot/kernel.A/` or `/boot/kernel.B/`. Map only those two
+	 * validated slot prefixes back to `/boot/kernel/` after exact lookup.
+	 */
+	if (strncmp(path, "/boot/kernel.A/", 15) == 0 ||
+	    strncmp(path, "/boot/kernel.B/", 15) == 0) {
+		size_t rest_len = plen - 15;
+		if (13 + rest_len <= ATRIUM_BOOT_MAX_PATH_LEN) {
+			memcpy(slot_canon, "/boot/kernel/", 13);
+			memcpy(slot_canon + 13, path + 15, rest_len + 1);
+			if (boot_path_ok(slot_canon, 13 + rest_len))
+				canon = slot_canon;
+		}
+	}
+	if (canon != NULL) {
+		for (i = 0; i < m->num_files; i++) {
+			if (strcmp(m->files[i].path, canon) == 0) {
+				if (ct_eq_bytes(m->files[i].sha256, actual_sha256,
+				    ATRIUM_BOOT_SHA256_LEN))
+					return (0);
+				return (EAUTH);
+			}
 		}
 	}
 

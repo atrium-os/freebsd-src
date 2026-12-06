@@ -639,6 +639,49 @@ test_dbx_esl_sha256(void)
 	tests_run++;
 }
 
+static void
+test_ab_slot_canonical_hash_check(void)
+{
+	struct atrium_boot_manifest m;
+	const char *canon_manifest =
+		"atrium-boot-manifest/1\n"
+		"release 16.0-ATRIUM-ab\n"
+		"file /boot/kernel/kernel "
+		"1111111111111111111111111111111111111111111111111111111111111111\n"
+		"file /boot/kernel/tessera_fs.ko "
+		"2222222222222222222222222222222222222222222222222222222222222222\n";
+	uint8_t h_kern[ATRIUM_BOOT_SHA256_LEN];
+	uint8_t h_bad[ATRIUM_BOOT_SHA256_LEN];
+	uint8_t h_kmod[ATRIUM_BOOT_SHA256_LEN];
+
+	memset(h_kern, 0x11, sizeof(h_kern));
+	memset(h_bad, 0x99, sizeof(h_bad));
+	memset(h_kmod, 0x22, sizeof(h_kmod));
+
+	assert(atrium_boot_manifest_parse(&m, canon_manifest,
+	    strlen(canon_manifest)) == 0);
+
+	/* Canonical /boot/kernel/ entries match /boot/kernel.A/ and /boot/kernel.B/. */
+	assert(atrium_boot_manifest_check_file_hash(&m,
+	    "/boot/kernel/kernel", h_kern) == 0);
+	assert(atrium_boot_manifest_check_file_hash(&m,
+	    "/boot/kernel.A/kernel", h_kern) == 0);
+	assert(atrium_boot_manifest_check_file_hash(&m,
+	    "/boot/kernel.B/kernel", h_kern) == 0);
+	assert(atrium_boot_manifest_check_file_hash(&m,
+	    "/boot/kernel.B/tessera_fs.ko", h_kmod) == 0);
+
+	/* Wrong hash on slot B refuses with EAUTH. */
+	assert(atrium_boot_manifest_check_file_hash(&m,
+	    "/boot/kernel.B/kernel", h_bad) == EAUTH);
+
+	/* Arbitrary other slot prefix (/boot/kernel.C/) is refused with EAUTH. */
+	assert(atrium_boot_manifest_check_file_hash(&m,
+	    "/boot/kernel.C/kernel", h_kern) == EAUTH);
+
+	tests_run++;
+}
+
 int
 main(void)
 {
@@ -651,6 +694,7 @@ main(void)
 	test_root_toml_adversarial();
 	test_tcg2_abi_layout();
 	test_dbx_esl_sha256();
+	test_ab_slot_canonical_hash_check();
 	printf("atrium_boot_manifest_test: %d/%d test suites passed\n",
 	    tests_run, tests_run);
 	return (0);
