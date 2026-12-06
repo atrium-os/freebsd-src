@@ -252,8 +252,24 @@ CLEANFILES+= ${SAFE_INCS} ${STAND_H_INC} ${OTHER_INC}
 # Compiled read-only + hash-free (-DTESSERA_STAND) so it links no
 # SHA/BLAKE3. Pass both vars on the command line so they reach this
 # sub-make: make LOADER_TESSERA_SUPPORT=yes TESSERA_SRCTOP=...
-LOADER_TESSERA_SUPPORT?=	no
-TESSERA_SRCTOP?=	/mnt/host/atrium-tessera
+.if !defined(TESSERA_SRCTOP)
+.if exists(${SRCTOP:H:H:H}/atrium-tessera/loader/tessera.c)
+TESSERA_SRCTOP=		${SRCTOP:H:H:H}/atrium-tessera
+.elif exists(${SRCTOP:H}/atrium-tessera/loader/tessera.c)
+TESSERA_SRCTOP=		${SRCTOP:H}/atrium-tessera
+.elif exists(${SRCTOP:H}/atrium/atrium-tessera/loader/tessera.c)
+TESSERA_SRCTOP=		${SRCTOP:H}/atrium/atrium-tessera
+.else
+TESSERA_SRCTOP=		/mnt/host/atrium-tessera
+.endif
+.endif
+.if !defined(LOADER_TESSERA_SUPPORT)
+.if exists(${TESSERA_SRCTOP}/loader/tessera.c)
+LOADER_TESSERA_SUPPORT=	yes
+.else
+LOADER_TESSERA_SUPPORT=	no
+.endif
+.endif
 .if ${LOADER_TESSERA_SUPPORT} == "yes"
 .PATH:		${TESSERA_SRCTOP}/core/src ${TESSERA_SRCTOP}/loader
 SRCS+=		error.c crc.c codec.c btree.c manifest.c pack.c volume.c \

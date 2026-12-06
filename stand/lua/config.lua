@@ -857,6 +857,13 @@ function config.loadelf()
 	end
 	hook.runAll("kernel.loaded")
 
+	local root_mf = loader.getenv("vfs.root.mountfrom")
+	if root_mf ~= nil and root_mf:match("^tessera:") then
+		if modules["tessera_fs"] == nil or modules["tessera_fs"].load ~= "NO" then
+			config.enableModule("tessera_fs")
+		end
+	end
+
 	print(MSG_MODLOADING)
 	status = loadModule(modules, not config.verbose)
 	hook.runAll("modules.loaded")

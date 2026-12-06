@@ -11,7 +11,24 @@ LOADER_MD_SUPPORT?=	yes
 # Atrium Tessera CAS-FS read-only support: register tessera_fsops in conf.c
 # when LOADER_TESSERA_SUPPORT=yes (opt-in; see libsa/Makefile for the
 # source pull-in). Kept in sync with the libsa gate via the same knob.
-LOADER_TESSERA_SUPPORT?=	no
+.if !defined(TESSERA_SRCTOP)
+.if exists(${SRCTOP:H:H:H}/atrium-tessera/loader/tessera.c)
+TESSERA_SRCTOP=		${SRCTOP:H:H:H}/atrium-tessera
+.elif exists(${SRCTOP:H}/atrium-tessera/loader/tessera.c)
+TESSERA_SRCTOP=		${SRCTOP:H}/atrium-tessera
+.elif exists(${SRCTOP:H}/atrium/atrium-tessera/loader/tessera.c)
+TESSERA_SRCTOP=		${SRCTOP:H}/atrium/atrium-tessera
+.else
+TESSERA_SRCTOP=		/mnt/host/atrium-tessera
+.endif
+.endif
+.if !defined(LOADER_TESSERA_SUPPORT)
+.if exists(${TESSERA_SRCTOP}/loader/tessera.c)
+LOADER_TESSERA_SUPPORT=	yes
+.else
+LOADER_TESSERA_SUPPORT=	no
+.endif
+.endif
 .if ${LOADER_TESSERA_SUPPORT} == "yes"
 CFLAGS+=	-DLOADER_TESSERA_SUPPORT
 .endif

@@ -63,6 +63,18 @@ LOCAL_MODULES_DIR?= ${LOCALBASE}/sys/modules
 .if !defined(LOCAL_MODULES) && exists(${LOCAL_MODULES_DIR})
 LOCAL_MODULES!= ls ${LOCAL_MODULES_DIR}
 .endif
+
+.if !defined(ATRIUM_TESSERA_KMOD_DIR)
+.if exists(${SYSDIR:H:H:H:H}/atrium-tessera/kmod/Makefile)
+ATRIUM_TESSERA_KMOD_DIR= ${SYSDIR:H:H:H:H}/atrium-tessera/kmod
+.elif exists(${SYSDIR:H:H}/atrium-tessera/kmod/Makefile)
+ATRIUM_TESSERA_KMOD_DIR= ${SYSDIR:H:H}/atrium-tessera/kmod
+.elif exists(${SYSDIR:H:H}/atrium/atrium-tessera/kmod/Makefile)
+ATRIUM_TESSERA_KMOD_DIR= ${SYSDIR:H:H}/atrium/atrium-tessera/kmod
+.else
+ATRIUM_TESSERA_KMOD_DIR= /mnt/host/atrium-tessera/kmod
+.endif
+.endif
 .endif
 
 .for target in all clean cleandepend cleandir clobber depend install \
@@ -81,6 +93,21 @@ modules-${target}:
 	    DIRPRFX="${module}/" \
 	    ${target:S/^reinstall$/install/:S/^clobber$/cleandir/}
 .endfor
+.if defined(ATRIUM_TESSERA_MOD) && ${ATRIUM_TESSERA_MOD} == "yes" && \
+    exists(${ATRIUM_TESSERA_KMOD_DIR}/Makefile) && \
+    !(defined(MODULES_OVERRIDE) && empty(MODULES_OVERRIDE)) && \
+    ${LOCAL_MODULES_DIR:tA} != ${ATRIUM_TESSERA_KMOD_DIR:H:tA}
+	@${ECHODIR} "===> tessera_fs (${target:S/^reinstall$/install/:S/^clobber$/cleandir/})"
+.if defined(RUSTC) && defined(BINDGEN) && defined(RUSTFMT) && exists(${SYSDIR}/rust/kmod.rust.mk)
+	@cd ${ATRIUM_TESSERA_KMOD_DIR}; ${MKMODULESENV} ${MAKE} \
+	    DIRPRFX="tessera_fs/" \
+	    ${target:S/^reinstall$/install/:S/^clobber$/cleandir/}
+.else
+	@cd ${ATRIUM_TESSERA_KMOD_DIR}; ${MKMODULESENV} ${MAKE} \
+	    TESSERA_C_DECODE=1 DIRPRFX="tessera_fs/" \
+	    ${target:S/^reinstall$/install/:S/^clobber$/cleandir/}
+.endif
+.endif
 .endif
 .endfor
 

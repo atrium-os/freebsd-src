@@ -71,6 +71,9 @@ nodevice	netmap
 #  netmap ctl cryptodev  raw NIC rings, CAM target, /dev/crypto
 #  vmm           bhyve, until the micro-VM lane needs it
 #  sysvipc ipsec mlx4* mlx5* ibcore ipoib iser hyperv
-#  zfs is NOT listed: the development VM root is ZFS.  Remove it once the
-#  Tessera root is the default.
+# Build and install tessera_fs.ko alongside every ATRIUM* kernel so Tessera
+# is available as the default root filesystem out of the box.
+makeoptions	ATRIUM_TESSERA_MOD=yes
+
+#  zfs stays loadable for legacy dev/J2 VMs; Tessera is the default root.
 makeoptions	WITHOUT_MODULES="linux linux64 linux_common linprocfs linsysfs linuxkpi linuxkpi_hdmi linuxkpi_video linuxkpi_wlan sctp tcp ipfw ipfw_nat ipfw_nat64 ipfw_nptv6 ipfw_pmod ipdivert libalias netgraph nfscl nfsd nfslockd nfscommon nfssvc krpc kgssapi kgssapi_krb5 smbfs netmap ctl cryptodev vmm sysvipc ipsec mlx4 mlx4en mlx4ib mlx5 mlx5en mlx5ib ibcore ipoib iser hyperv"
