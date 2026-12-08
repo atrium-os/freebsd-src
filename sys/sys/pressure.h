@@ -29,12 +29,14 @@
 #include <sys/ioccom.h>
 
 /* Bound on per-jail slots reported in a snapshot (matches kern_pressure.c). */
-#define	PRESSURE_MAX_JAILS	16
+#define	PRESSURE_MAX_JAILS	64
+/* Legacy v1 slot bound kept for PRESSURE_GET_V1 backward compatibility. */
+#define	PRESSURE_MAX_JAILS_V1	16
 
 /* Bytes of jail name reported per slot (NUL-terminated, truncated). Lets the
  * jailed memfed budgeter match snapshot entries to its by-name config without
  * resolving sibling jids (which jail isolation forbids). Atrium jail names
- * (atrium-/app-/...) are short; 64 is ample and keeps the snapshot < 8 KiB. */
+ * (atrium-/app-/...) are short; 64 is ample and 64 slots stays <= IOCPARM_MAX. */
 #define	PRESSURE_JAIL_NAME	64
 
 /* Decaying averages are reported in basis points: fraction x10000 (100% = 10000),
@@ -69,7 +71,30 @@ struct pressure_snapshot {
 	struct pressure_jail_stat ps_jails[PRESSURE_MAX_JAILS];
 };
 
+/* Legacy v1 pressure snapshot (16-jail fixed cap) for PRESSURE_GET_V1 fallback. */
+struct pressure_snapshot_v1 {
+	uint64_t	ps_some_ns;
+	uint64_t	ps_full_ns;
+	uint32_t	ps_some_avg10;
+	uint32_t	ps_some_avg60;
+	uint32_t	ps_some_avg300;
+	uint32_t	ps_full_avg10;
+	uint32_t	ps_full_avg60;
+	uint32_t	ps_full_avg300;
+	int32_t		ps_nstalled;
+	uint32_t	ps_njails;
+	struct pressure_jail_stat ps_jails[PRESSURE_MAX_JAILS_V1];
+};
+
+#if defined(_KERNEL) || (defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L)
+_Static_assert(sizeof(struct pressure_snapshot) <= IOCPARM_MAX,
+    "pressure_snapshot exceeds FreeBSD IOCPARM_MAX");
+_Static_assert(sizeof(struct pressure_snapshot) <= IOCPARM_MASK,
+    "pressure_snapshot exceeds FreeBSD IOCPARM_MASK");
+#endif
+
 #define	PRESSURE_GET	_IOR('P', 1, struct pressure_snapshot)
+#define	PRESSURE_GET_V1	_IOR('P', 1, struct pressure_snapshot_v1)
 
 #ifdef _KERNEL
 

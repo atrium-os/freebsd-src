@@ -63,6 +63,7 @@
 #include <sys/malloc.h>
 #include <sys/mutex.h>
 #include <sys/sbuf.h>
+#include <sys/sx.h>
 #include <sys/pcpu.h>
 #include <sys/pressure.h>
 #include <sys/proc.h>
@@ -386,6 +387,8 @@ struct laminar_lane_entity {
 	void		*le_priv;	/* owning /dev/laminar fd cookie */
 	u_char		le_saved_upri;	/* pre-band td_base_user_pri */
 	bool		le_banded;	/* K-a band applied */
+	bool		le_audio_short;	/* short-period audio lane on preferred CPU */
+	int		le_util_pm;	/* capacity-scaled util cached at admit */
 	uint64_t	le_gen;		/* bumped at teardown (K-b adopters) */
 	/* stats (read via LAMIOC_STATS) */
 	uint64_t	le_periods;
@@ -437,14 +440,83 @@ static void laminar_lane_band_apply(struct thread *td,
     struct laminar_lane_entity *le);
 static void laminar_lane_band_restore(pid_t pid, lwpid_t tid, u_char saved);
 
-#define	LAMINAR_MAX_PRISONS	32
+#define	LAMINAR_JAIL_NAME_MAX			128
+#define	LAMINAR_WEIGHT_MIN			16U
+#define	LAMINAR_WEIGHT_DEFAULT			1024U
+#define	LAMINAR_WEIGHT_MAX			8192U
+#define	LAMINAR_WEIGHT_TIER_S1			8192U
+#define	LAMINAR_WEIGHT_TIER_U0			4096U
+#define	LAMINAR_WEIGHT_TIER_U1			1024U
+#define	LAMINAR_WEIGHT_TIER_U2			64U
+
+#define	LAMINAR_CPUBIAS_DEFAULT			0U
+#define	LAMINAR_CPUBIAS_PREFER_PERFORMANCE	1U
+#define	LAMINAR_CPUBIAS_PREFER_HOUSEKEEPING	2U
+
+#define	LAMINAR_ACTIVATION_AUTO			0U
+#define	LAMINAR_ACTIVATION_MANUAL		1U
+#define	LAMINAR_POSTURE_BATTERY_SAVER_MAX	2
+#define	LAMINAR_POSTURE_GAME			9
+#define	LAMINAR_POSTURE_MAX			10
+
+#define	LAMINAR_TTL_MIN_MS			5000U
+#define	LAMINAR_TTL_MAX_MS			10000U
+
+#define	LAM_JAIL_REQ_CLEAR			0x00000001U
+#define	LAM_POSTURE_FLAG_RELEASE		0x00000001U
+
+#define	LAMINAR_AUDIO_SHORT_T_US		10000ULL
+#define	LAMINAR_AUDIO_RESERVE_PM		200
+
+static int laminar_preempt_burst_cap = 4;
+static u_long laminar_wake_preemptions = 0;
+static int laminar_audio_preferred_cpu = -1;
+static int laminar_effective_power_policy = 5;
+static void laminar_recompute_effective_posture(void);
+
+#define	LAMINAR_MAX_PRISONS	64
 struct laminar_prison {
 	int		lpr_id;		/* prison.pr_id, -1 = free */
-	uint32_t	lpr_weight;	/* user-set; LAMINAR_NICE_0_WEIGHT default */
+	uint32_t	lpr_weight;	/* effective; LAMINAR_NICE_0_WEIGHT default */
+	uint32_t	lpr_base_weight;/* baseline before /dev/laminar-ctl */
 	uint32_t	lpr_nthreads;	/* atomic-updated runnable count */
 	uint32_t	lpr_broker;	/* D9: deadline_broker capability */
+	uint32_t	lpr_cpubias;	/* LAMINAR_CPUBIAS_* */
+	uint32_t	lpr_protected_s1; /* Tier S1 protection bit */
 };
 static struct laminar_prison laminar_prisons[LAMINAR_MAX_PRISONS];
+
+static bool
+laminar_is_s1_jail_name(const char *name)
+{
+	if (name == NULL || name[0] == '\0')
+		return (false);
+	if (strcmp(name, "0") == 0 || strcmp(name, "prison0") == 0)
+		return (true);
+	if (strncmp(name, "atrium-", 7) == 0 ||
+	    strncmp(name, "system-", 7) == 0 ||
+	    strncmp(name, "app-org-atrium-forum-wm", 23) == 0 ||
+	    strncmp(name, "app-org-atrium-vestibulum", 25) == 0 ||
+	    strncmp(name, "app-org-atrium-ostiarius", 24) == 0 ||
+	    strncmp(name, "app-org-atrium-frescod", 22) == 0 ||
+	    strncmp(name, "app-org-atrium-choragus", 23) == 0 ||
+	    strncmp(name, "app-org-atrium-lyrad", 20) == 0 ||
+	    strncmp(name, "app-org-atrium-limend", 21) == 0)
+		return (true);
+	return (false);
+}
+
+static bool
+laminar_is_protected_prison(const struct prison *pr,
+    const struct laminar_prison *lpr)
+{
+	if (pr == NULL || pr == &prison0 || pr->pr_id == 0)
+		return (true);
+	if (lpr != NULL && (atomic_load_int(&lpr->lpr_protected_s1) != 0 ||
+	    atomic_load_int(&lpr->lpr_broker) != 0))
+		return (true);
+	return (laminar_is_s1_jail_name(pr->pr_name));
+}
 
 /*
  * Initialize all slots to "empty" (lpr_id = -1) at boot.  Done via
@@ -462,8 +534,11 @@ laminar_prisons_init(void *arg __unused)
 	for (i = 0; i < LAMINAR_MAX_PRISONS; i++) {
 		laminar_prisons[i].lpr_id = -1;
 		laminar_prisons[i].lpr_weight = LAMINAR_NICE_0_WEIGHT;
+		laminar_prisons[i].lpr_base_weight = LAMINAR_NICE_0_WEIGHT;
 		laminar_prisons[i].lpr_nthreads = 0;
 		laminar_prisons[i].lpr_broker = 0;
+		laminar_prisons[i].lpr_cpubias = LAMINAR_CPUBIAS_DEFAULT;
+		laminar_prisons[i].lpr_protected_s1 = 0;
 	}
 }
 SYSINIT(laminar_prisons, SI_SUB_INTRINSIC, SI_ORDER_ANY,
@@ -505,7 +580,11 @@ laminar_prison_claim(int pr_id)
 		expected = -1;
 		if (atomic_cmpset_int(&lpr->lpr_id, expected, pr_id)) {
 			lpr->lpr_weight = LAMINAR_NICE_0_WEIGHT;
+			lpr->lpr_base_weight = LAMINAR_NICE_0_WEIGHT;
 			lpr->lpr_nthreads = 0;
+			lpr->lpr_broker = 0;
+			lpr->lpr_cpubias = LAMINAR_CPUBIAS_DEFAULT;
+			lpr->lpr_protected_s1 = (pr_id == 0) ? 1U : 0U;
 			return (lpr);
 		}
 		/* Lost the race?  Maybe this is now our pr_id. */
@@ -789,6 +868,8 @@ struct laminar_tdq {
 	int		ltdq_last_local_preempt; /* (t) ticks @ last same-CPU
 						 *      AST fire; cooldown for
 						 *      local cost-preempt. */
+	int		ltdq_preempt_win_tick;	/* (t) 10 ms burst window start */
+	u_int		ltdq_preempt_win_cnt;	/* (t) wake preempts in window */
 
 	/* Aggregate state. */
 	int		ltdq_load;	/* (ts) Total runnable. */
@@ -952,6 +1033,8 @@ tdq_setup(struct laminar_tdq *tdq, int id)
 	tdq->ltdq_signal_ewma = 0;
 	tdq->ltdq_streak = 0;
 	tdq->ltdq_last_xfer = 0;
+	tdq->ltdq_preempt_win_tick = 0;
+	tdq->ltdq_preempt_win_cnt = 0;
 	for (int s = 0; s < LAMINAR_NSHARDS; s++)
 		tdq->ltdq_shard_min[s] = UINT64_MAX;
 	snprintf(tdq->ltdq_name, sizeof(tdq->ltdq_name),
@@ -1195,6 +1278,32 @@ laminar_sysctl_register(void *arg __unused)
 	    CTLFLAG_RW | CTLFLAG_MPSAFE, NULL, "Laminar scheduler tunables");
 	if (root == NULL)
 		return;
+	if (mp_ncpus >= 2) {
+		int best_audio = -1, best_cap = -1;
+
+		CPU_FOREACH(i) {
+			int cap = atomic_load_int(&LAMINAR_TDQ_CPU(i)->ltdq_capacity);
+
+			if (i == 0)
+				continue;
+			if (cap > best_cap) {
+				best_cap = cap;
+				best_audio = i;
+			}
+		}
+		laminar_audio_preferred_cpu = best_audio;
+	} else {
+		laminar_audio_preferred_cpu = -1;
+	}
+	SYSCTL_ADD_INT(NULL, SYSCTL_CHILDREN(root), OID_AUTO,
+	    "preempt_burst_cap", CTLFLAG_RW, &laminar_preempt_burst_cap, 0,
+	    "Max lag-gated high-over-low wake preemptions per CPU per 10 ms");
+	SYSCTL_ADD_ULONG(NULL, SYSCTL_CHILDREN(root), OID_AUTO,
+	    "wake_preemptions", CTLFLAG_RW, &laminar_wake_preemptions,
+	    "Count of lag-gated high-over-low wake preemptions triggered");
+	SYSCTL_ADD_INT(NULL, SYSCTL_CHILDREN(root), OID_AUTO,
+	    "audio_preferred_cpu", CTLFLAG_RW, &laminar_audio_preferred_cpu, 0,
+	    "Performance CPU reserving short-period audio headroom (-1=off)");
 	CPU_FOREACH(i) {
 		tdq = LAMINAR_TDQ_CPU(i);
 		snprintf(name, sizeof(name), "cpu%d", i);
@@ -1598,14 +1707,56 @@ laminar_placement_cost(const struct laminar_tdq *tdq)
  * single-domain systems the NUMA term is 0 and this is identical
  * to laminar_placement_cost.
  */
+static int
+laminar_tdq_capacity_of(const struct laminar_tdq *tdq)
+{
+	int cap;
+
+	cap = atomic_load_int(&tdq->ltdq_capacity);
+	if (cap <= 0)
+		cap = LAMINAR_CAP_BASE;
+	return (cap);
+}
+
 static __inline int
 laminar_thread_cost(struct thread *td, int cpu)
 {
 	struct laminar_tdq *tdq = LAMINAR_TDQ_CPU(cpu);
+	struct prison *pr;
+	struct laminar_prison *lpr;
 	struct thread *ct;
-	int cost;
+	int cost, cap, max_cap, min_cap, cpubias;
 
 	cost = laminar_scaled_cost(tdq) + laminar_numa_cost(td, cpu);
+	pr = laminar_prison_of(td);
+	if (pr != NULL && (lpr = laminar_prison_lookup(pr->pr_id)) != NULL) {
+		cpubias = atomic_load_int(&lpr->lpr_cpubias);
+		if (cpubias != (int)LAMINAR_CPUBIAS_DEFAULT) {
+			int c;
+
+			cap = laminar_tdq_capacity_of(tdq);
+			max_cap = cap;
+			min_cap = cap;
+			CPU_FOREACH(c) {
+				int cc = laminar_tdq_capacity_of(
+				    LAMINAR_TDQ_CPU(c));
+				if (cc > max_cap)
+					max_cap = cc;
+				if (cc < min_cap)
+					min_cap = cc;
+			}
+			if (max_cap > min_cap) {
+				if (cpubias ==
+				    (int)LAMINAR_CPUBIAS_PREFER_PERFORMANCE &&
+				    cap < max_cap)
+					cost += 64;
+				else if (cpubias ==
+				    (int)LAMINAR_CPUBIAS_PREFER_HOUSEKEEPING &&
+				    cap > min_cap)
+					cost += 64;
+			}
+		}
+	}
 	/*
 	 * Above-timeshare occupancy: if the CPU is currently running an
 	 * RT/interrupt-class thread that the candidate CANNOT preempt, the
@@ -1826,7 +1977,18 @@ sched_laminar_pickcpu(struct thread *td, int flags)
 		 * runs perfectly fair, 50% at 60%+ spread with one starved
 		 * thread).  Forks always do the full scan.
 		 */
-		if (td->td_lastcpu != NOCPU &&
+		bool bias_skip_fast = false;
+		struct prison *_bpr = laminar_prison_of(td);
+		if (_bpr != NULL) {
+			struct laminar_prison *_blpr =
+			    laminar_prison_lookup(_bpr->pr_id);
+			if (_blpr != NULL &&
+			    atomic_load_int(&_blpr->lpr_cpubias) !=
+			    (int)LAMINAR_CPUBIAS_DEFAULT)
+				bias_skip_fast = true;
+		}
+		if (!bias_skip_fast &&
+		    td->td_lastcpu != NOCPU &&
 		    atomic_load_int(&_ts_tdq->ltdq_load) == 0 &&
 		    atomic_load_int(&_ts_tdq->ltdq_resistance) == 0 &&
 		    atomic_load_int(&_ts_tdq->ltdq_resistance_power) == 0 &&
@@ -2056,6 +2218,7 @@ laminar_jails_sysctl(SYSCTL_HANDLER_ARGS)
 		struct laminar_prison *lpr = laminar_prison_claim(id);
 		if (lpr == NULL)
 			return (ENOMEM);
+		atomic_store_int(&lpr->lpr_base_weight, w);
 		atomic_store_int(&lpr->lpr_weight, w);
 		return (0);
 	}
@@ -2638,7 +2801,7 @@ energy_member_unregister(int id)
 	mtx_lock(&energy_lock);
 	if (energy_members[id].em_used && energy_members[id].em_actuate != NULL)
 		energy_members[id].em_actuate(energy_members[id].em_arg, 0,
-		    laminar_power_policy);
+		    atomic_load_int(&laminar_effective_power_policy));
 	energy_members[id].em_used = false;
 	mtx_unlock(&energy_lock);
 }
@@ -2702,7 +2865,7 @@ laminar_ctrl_cb_federation(void)
 	uint64_t weight[ENERGY_MAX_MEMBERS];
 	bool active[ENERGY_MAX_MEMBERS];
 	uint64_t cap = energy_cap_mw;
-	int posture = laminar_power_policy;
+	int posture = atomic_load_int(&laminar_effective_power_policy);
 	int i;
 
 	mtx_lock(&energy_lock);
@@ -3066,38 +3229,6 @@ laminar_cpu_demand_mw(void *arg __unused, int posture __unused)
  * here folds the old standalone power-policy application into the same path,
  * so the cap-clamp and the posture set-point cannot diverge.
  */
-static void
-laminar_cpu_actuate(void *arg __unused, uint64_t mw, int posture)
-{
-	int i;
-
-	/* Posture set-point: re-assert the policy knobs for this posture. */
-	laminar_apply_power_policy(posture);
-
-	if (mw == 0 || laminar_dvfs_n_levels == 0) {
-		laminar_dvfs_budget_idx = -1;	/* uncapped */
-		return;
-	}
-	/* fastest level whose full power fits the budget; levels are
-	 * sorted fastest-first, so scan forward to the first that fits */
-	for (i = 0; i < laminar_dvfs_n_levels; i++) {
-		if ((uint64_t)laminar_dvfs_levels[i].total_set.power <= mw)
-			break;
-	}
-	if (i >= laminar_dvfs_n_levels)
-		i = laminar_dvfs_n_levels - 1;	/* even the floor exceeds */
-	laminar_dvfs_budget_idx = i;
-}
-
-static struct taskqueue *laminar_dvfs_tq;
-static struct task laminar_dvfs_task;
-static int laminar_dvfs_task_inflight;	/* coalesce enqueues */
-
-SYSCTL_INT(_kern_sched, OID_AUTO, phaseh_enable, CTLFLAG_RW,
-    &laminar_phaseh_enable, 0,
-    "Laminar phase H (DVFS) master enable; controller writes P-state via "
-    "cpufreq(4) when 1 and a backend is present");
-
 /*
  * Phase H.4: power policy table.  power_policy (0..10) maps to a set
  * of underlying knobs that shape both the parking controller (phase G)
@@ -3127,7 +3258,7 @@ static const struct laminar_policy_knobs {
 };
 
 static void
-laminar_apply_power_policy(int level)
+laminar_apply_table_knobs(int level)
 {
 	const struct laminar_policy_knobs *k;
 
@@ -3135,12 +3266,56 @@ laminar_apply_power_policy(int level)
 		level = 0;
 	if (level > 10)
 		level = 10;
-	laminar_power_policy = level;
+	atomic_store_int(&laminar_effective_power_policy, level);
 	k = &laminar_policy_table[level];
 	laminar_ctrl_headroom = k->headroom;
 	laminar_ctrl_park_pat = k->park_pat;
 	laminar_dvfs_target_headroom = k->dvfs_headroom;
 	laminar_dvfs_down_patience = k->dvfs_down_pat;
+}
+
+static void
+laminar_cpu_actuate(void *arg __unused, uint64_t mw, int posture)
+{
+	int i;
+
+	/* Posture set-point: re-assert policy knobs without mutating baseline. */
+	laminar_apply_table_knobs(posture);
+
+	if (mw == 0 || laminar_dvfs_n_levels == 0) {
+		laminar_dvfs_budget_idx = -1;	/* uncapped */
+		return;
+	}
+	/* fastest level whose full power fits the budget; levels are
+	 * sorted fastest-first, so scan forward to the first that fits */
+	for (i = 0; i < laminar_dvfs_n_levels; i++) {
+		if ((uint64_t)laminar_dvfs_levels[i].total_set.power <= mw)
+			break;
+	}
+	if (i >= laminar_dvfs_n_levels)
+		i = laminar_dvfs_n_levels - 1;	/* even the floor exceeds */
+	laminar_dvfs_budget_idx = i;
+}
+
+static struct taskqueue *laminar_dvfs_tq;
+static struct task laminar_dvfs_task;
+static int laminar_dvfs_task_inflight;	/* coalesce enqueues */
+
+SYSCTL_INT(_kern_sched, OID_AUTO, phaseh_enable, CTLFLAG_RW,
+    &laminar_phaseh_enable, 0,
+    "Laminar phase H (DVFS) master enable; controller writes P-state via "
+    "cpufreq(4) when 1 and a backend is present");
+
+static void
+laminar_apply_power_policy(int level)
+{
+
+	if (level < 0)
+		level = 0;
+	if (level > 10)
+		level = 10;
+	atomic_store_int(&laminar_power_policy, level);
+	laminar_recompute_effective_posture();
 }
 
 static int
@@ -3201,6 +3376,9 @@ SYSCTL_PROC(_kern_sched, OID_AUTO, power_policy_name,
     laminar_power_policy_name_sysctl, "A",
     "Laminar power policy by name: 'powersave' (level 0), 'balanced' "
     "(5, default), or 'performance' (10)");
+SYSCTL_INT(_kern_sched, OID_AUTO, effective_power_policy, CTLFLAG_RD,
+    &laminar_effective_power_policy, 0,
+    "Effective Laminar power posture: max(power_policy, active /dev/laminar-ctl leases)");
 SYSCTL_INT(_kern_sched, OID_AUTO, phaseh_present, CTLFLAG_RD,
     &laminar_phaseh_present, 0,
     "1 if a cpufreq(4) backend was found for any CPU, 0 otherwise");
@@ -4374,14 +4552,58 @@ struct lam_lane_req_for {
 	uint64_t	anchor_ns;
 };
 
-#define	LAMIOC_SPONSOR	_IOW('L', 1, struct lam_lane_req)
-#define	LAMIOC_WITHDRAW	_IO('L', 2)
-#define	LAMIOC_YIELD	_IO('L', 3)
-#define	LAMIOC_STATS	_IOR('L', 4, struct lam_lane_stats)
+struct lam_jail_weight_req {
+	uint32_t	struct_size;
+	uint32_t	flags;
+	uint64_t	jail_gen;
+	uint32_t	weight;
+	uint32_t	ttl_ms;
+	uint32_t	_reserved;
+	int32_t		jid_hint;
+	char		jail_name[LAMINAR_JAIL_NAME_MAX];
+};
+
+struct lam_jail_cpubias_req {
+	uint32_t	struct_size;
+	uint32_t	flags;
+	uint64_t	jail_gen;
+	uint32_t	cpubias;
+	uint32_t	ttl_ms;
+	uint32_t	_reserved;
+	int32_t		jid_hint;
+	char		jail_name[LAMINAR_JAIL_NAME_MAX];
+};
+
+struct lam_posture_lease_req {
+	uint32_t	struct_size;
+	uint32_t	flags;
+	uint32_t	posture;
+	uint32_t	activation_source;
+	uint32_t	ttl_ms;
+	uint32_t	_reserved;
+};
+
+_Static_assert(sizeof(struct lam_lane_req_for) == 32,
+    "lam_lane_req_for ABI mismatch");
+_Static_assert(sizeof(struct lam_jail_weight_req) == 160,
+    "lam_jail_weight_req ABI mismatch");
+_Static_assert(sizeof(struct lam_jail_cpubias_req) == 160,
+    "lam_jail_cpubias_req ABI mismatch");
+_Static_assert(sizeof(struct lam_posture_lease_req) == 24,
+    "lam_posture_lease_req ABI mismatch");
+
+#define	LAMIOC_SPONSOR		_IOW('L', 1, struct lam_lane_req)
+#define	LAMIOC_WITHDRAW		_IO('L', 2)
+#define	LAMIOC_YIELD		_IO('L', 3)
+#define	LAMIOC_STATS		_IOR('L', 4, struct lam_lane_stats)
 #define	LAMIOC_SPONSOR_FOR	_IOW('L', 5, struct lam_lane_req_for)
 #define	LAMIOC_WITHDRAW_FOR	_IOW('L', 6, struct lam_lane_req_for)
 #define	LAMIOC_ADOPT		_IOW('L', 7, struct lam_lane_req_for)
 #define	LAMIOC_DROP		_IO('L', 8)
+#define	LAMIOC_UPDATE_FOR	_IOW('L', 9, struct lam_lane_req_for)
+#define	LAMIOC_SET_JAIL_WEIGHT	_IOW('L', 10, struct lam_jail_weight_req)
+#define	LAMIOC_SET_JAIL_CPUBIAS	_IOW('L', 11, struct lam_jail_cpubias_req)
+#define	LAMIOC_POSTURE_LEASE	_IOW('L', 12, struct lam_posture_lease_req)
 
 /*
  * Miss event record, delivered to the owning fd via read(2); EVFILT_READ
@@ -4541,13 +4763,53 @@ laminar_lane_replenish(void *arg)
  * ticks in phase with the hardware the deadline derives from.
  */
 static int
+laminar_scaled_util_pm(uint64_t q_us, uint64_t t_us, int cap)
+{
+	uint64_t denom;
+
+	if (cap <= 0)
+		cap = LAMINAR_CAP_BASE;
+	denom = t_us * (uint64_t)cap;
+	return ((int)((q_us * 1000ULL * LAMINAR_CAP_BASE + denom - 1) / denom));
+}
+
+static bool
+laminar_cpu_has_lane_room(struct laminar_tdq *tdq, int add_pm, bool is_audio,
+    int audio_cpu, int ncpus)
+{
+	int used_total, used_non_audio = 0, i, max_non_audio;
+
+	used_total = tdq->ltdq_lane_util;
+	if (used_total + add_pm > laminar_deadline_util_max)
+		return (false);
+	if (ncpus >= 2 && audio_cpu >= 0 && tdq->ltdq_id == audio_cpu &&
+	    !is_audio) {
+		for (i = 0; i < LAMINAR_LANE_MAX; i++) {
+			struct laminar_lane_entity *e = &tdq->ltdq_lane[i];
+
+			if (e->le_td != NULL && !e->le_audio_short)
+				used_non_audio += e->le_util_pm;
+		}
+		max_non_audio = laminar_deadline_util_max -
+		    LAMINAR_AUDIO_RESERVE_PM;
+		if (max_non_audio < 0)
+			max_non_audio = 0;
+		if (used_non_audio + add_pm > max_non_audio)
+			return (false);
+	}
+	return (true);
+}
+
+static int
 laminar_lane_sponsor_td(struct thread *target, uint64_t q_us, uint64_t t_us,
     uint64_t anchor_ns, void *priv)
 {
 	struct laminar_tdq *tdq;
 	struct laminar_lane_entity *le = NULL;
 	sbintime_t now, first, t_sbt;
-	int cpu, best_cpu = -1, best_util = INT_MAX, util, i;
+	int cpu, best_cpu = -1, best_util = INT_MAX, util = 0, i;
+	int audio_cpu, ncpus = 0;
+	bool is_audio;
 
 	if (!laminar_deadline_enable)
 		return (ENXIO);
@@ -4555,14 +4817,51 @@ laminar_lane_sponsor_td(struct thread *target, uint64_t q_us, uint64_t t_us,
 		return (EINVAL);
 	if (td_get_sched(target)->ts_lane != NULL)
 		return (EBUSY);
-	util = (int)((q_us * 1000) / t_us);	/* per-mille */
 
-	CPU_FOREACH(cpu) {
-		int u = LAMINAR_TDQ_CPU(cpu)->ltdq_lane_util;
+	CPU_FOREACH(cpu)
+		ncpus++;
+	audio_cpu = laminar_audio_preferred_cpu;
+	is_audio = (ncpus >= 2 && audio_cpu >= 0 &&
+	    t_us <= LAMINAR_AUDIO_SHORT_T_US);
 
-		if (u + util <= laminar_deadline_util_max && u < best_util) {
-			best_util = u;
-			best_cpu = cpu;
+	if (is_audio) {
+		tdq = LAMINAR_TDQ_CPU(audio_cpu);
+		int cap = laminar_tdq_capacity_of(tdq);
+		int pm = laminar_scaled_util_pm(q_us, t_us, cap);
+
+		if (laminar_cpu_has_lane_room(tdq, pm, true, audio_cpu, ncpus)) {
+			best_cpu = audio_cpu;
+			best_util = tdq->ltdq_lane_util;
+			util = pm;
+		}
+	}
+	if (best_cpu < 0) {
+		/* Non-audio short lanes prefer non-audio CPUs first. */
+		CPU_FOREACH(cpu) {
+			struct laminar_tdq *cand = LAMINAR_TDQ_CPU(cpu);
+			int cap = laminar_tdq_capacity_of(cand);
+			int pm = laminar_scaled_util_pm(q_us, t_us, cap);
+			int u = cand->ltdq_lane_util;
+
+			if (ncpus >= 2 && cpu == audio_cpu)
+				continue;
+			if (laminar_cpu_has_lane_room(cand, pm, is_audio,
+			    audio_cpu, ncpus) && u < best_util) {
+				best_util = u;
+				best_cpu = cpu;
+				util = pm;
+			}
+		}
+	}
+	if (best_cpu < 0 && ncpus >= 2 && audio_cpu >= 0) {
+		struct laminar_tdq *cand = LAMINAR_TDQ_CPU(audio_cpu);
+		int cap = laminar_tdq_capacity_of(cand);
+		int pm = laminar_scaled_util_pm(q_us, t_us, cap);
+
+		if (laminar_cpu_has_lane_room(cand, pm, is_audio, audio_cpu,
+		    ncpus)) {
+			best_cpu = audio_cpu;
+			util = pm;
 		}
 	}
 	if (best_cpu < 0)
@@ -4590,6 +4889,10 @@ laminar_lane_sponsor_td(struct thread *target, uint64_t q_us, uint64_t t_us,
 
 	tdq = LAMINAR_TDQ_CPU(best_cpu);
 	LAMINAR_TDQ_LOCK(tdq);
+	if (!laminar_cpu_has_lane_room(tdq, util, is_audio, audio_cpu, ncpus)) {
+		LAMINAR_TDQ_UNLOCK(tdq);
+		return (ENOSPC);
+	}
 	for (i = 0; i < LAMINAR_LANE_MAX; i++) {
 		if (tdq->ltdq_lane[i].le_td == NULL) {
 			le = &tdq->ltdq_lane[i];
@@ -4613,6 +4916,8 @@ laminar_lane_sponsor_td(struct thread *target, uint64_t q_us, uint64_t t_us,
 	le->le_priv = priv;
 	le->le_saved_upri = 0;
 	le->le_banded = false;
+	le->le_audio_short = is_audio;
+	le->le_util_pm = util;
 	le->le_td = target;
 	td_get_sched(target)->ts_lane = le;
 	tdq->ltdq_lane_n++;
@@ -4743,7 +5048,7 @@ laminar_lane_teardown_common(struct laminar_lane_entity *le,
 		LAMINAR_TDQ_UNLOCK(tdq);
 		return;
 	}
-	util = (int)((le->le_q_us * 1000) / le->le_t_us);
+	util = le->le_util_pm;
 	if (restore_prio && le->le_banded) {
 		/* capture identity while otd is still pinned by le_td */
 		opid = otd->td_proc->p_pid;
@@ -4754,11 +5059,16 @@ laminar_lane_teardown_common(struct laminar_lane_entity *le,
 	le->le_td = NULL;	/* pick + replenish stop touching it */
 	le->le_priv = NULL;
 	le->le_banded = false;
+	le->le_audio_short = false;
+	le->le_util_pm = 0;
 	le->le_gen++;		/* invalidates K-b adopters */
 	if (td_get_sched(otd)->ts_lane == le)
 		td_get_sched(otd)->ts_lane = NULL;
 	tdq->ltdq_lane_n--;
-	tdq->ltdq_lane_util -= util;
+	if (tdq->ltdq_lane_util >= util)
+		tdq->ltdq_lane_util -= util;
+	else
+		tdq->ltdq_lane_util = 0;
 	LAMINAR_TDQ_UNLOCK(tdq);
 	callout_drain(&le->le_callout);
 	if (banded)
@@ -5120,6 +5430,104 @@ laminar_lane_ioctl(struct cdev *dev, u_long cmd, caddr_t data, int fflag,
 		return (laminar_lane_withdraw(td));
 	case LAMIOC_YIELD:
 		return (laminar_lane_yield(td));
+	case LAMIOC_UPDATE_FOR: {
+		struct lam_lane_req_for *r = (struct lam_lane_req_for *)data;
+		struct laminar_lane_priv *priv;
+		struct laminar_lane_entity *le;
+		struct laminar_tdq *tdq;
+		struct thread *target;
+		int new_pm, new_total, ncpus = 0, c, cap, audio_cpu;
+		bool is_audio;
+
+		if (!laminar_deadline_enable)
+			return (ENXIO);
+		if (r->q_us == 0 || r->t_us < 1000 || r->t_us > 1000000 ||
+		    r->q_us > r->t_us)
+			return (EINVAL);
+		if (devfs_get_cdevpriv((void **)&priv) != 0)
+			priv = NULL;
+		target = tdfind(r->tid, r->pid);
+		if (target == NULL)
+			return (ESRCH);
+		if (p_cansee(td, target->td_proc) != 0) {
+			PROC_UNLOCK(target->td_proc);
+			return (ESRCH);
+		}
+		le = td_get_sched(target)->ts_lane;
+		if (le == NULL || le->le_td != target) {
+			PROC_UNLOCK(target->td_proc);
+			return (ENOENT);
+		}
+		if (priv == NULL || le->le_priv != priv) {
+			PROC_UNLOCK(target->td_proc);
+			return (EPERM);
+		}
+		CPU_FOREACH(c)
+			ncpus++;
+		audio_cpu = laminar_audio_preferred_cpu;
+		tdq = LAMINAR_TDQ_CPU(le->le_cpu);
+		cap = laminar_tdq_capacity_of(tdq);
+		new_pm = laminar_scaled_util_pm(r->q_us, r->t_us, cap);
+		is_audio = (ncpus >= 2 && audio_cpu >= 0 &&
+		    r->t_us <= LAMINAR_AUDIO_SHORT_T_US);
+
+		LAMINAR_TDQ_LOCK(tdq);
+		if (le->le_td != target || le->le_priv != priv) {
+			LAMINAR_TDQ_UNLOCK(tdq);
+			PROC_UNLOCK(target->td_proc);
+			return (le->le_td != target ? ENOENT : EPERM);
+		}
+		new_total = (tdq->ltdq_lane_util >= le->le_util_pm) ?
+		    (tdq->ltdq_lane_util - le->le_util_pm + new_pm) : new_pm;
+		if (new_total > laminar_deadline_util_max) {
+			LAMINAR_TDQ_UNLOCK(tdq);
+			PROC_UNLOCK(target->td_proc);
+			return (ENOSPC);
+		}
+		if (ncpus >= 2 && audio_cpu >= 0 &&
+		    tdq->ltdq_id == audio_cpu && !is_audio) {
+			int non_audio_pm = new_pm, idx;
+			int max_na = laminar_deadline_util_max -
+			    LAMINAR_AUDIO_RESERVE_PM;
+
+			for (idx = 0; idx < LAMINAR_LANE_MAX; idx++) {
+				struct laminar_lane_entity *e =
+				    &tdq->ltdq_lane[idx];
+				if (e != le && e->le_td != NULL &&
+				    !e->le_audio_short)
+					non_audio_pm += e->le_util_pm;
+			}
+			if (max_na < 0)
+				max_na = 0;
+			if (non_audio_pm > max_na) {
+				LAMINAR_TDQ_UNLOCK(tdq);
+				PROC_UNLOCK(target->td_proc);
+				return (ENOSPC);
+			}
+		}
+		le->le_q_us = r->q_us;
+		le->le_t_us = r->t_us;
+		le->le_t_sbt = (sbintime_t)r->t_us * SBT_1US;
+		if (le->le_budget_us > (int64_t)r->q_us)
+			le->le_budget_us = (int64_t)r->q_us;
+		le->le_util_pm = new_pm;
+		le->le_audio_short = is_audio;
+		tdq->ltdq_lane_util = new_total;
+		if (r->anchor_ns != 0) {
+			sbintime_t now = sbinuptime();
+			sbintime_t asbt = nstosbt((int64_t)r->anchor_ns);
+			sbintime_t first = (asbt <= now) ?
+			    (asbt + ((now - asbt) / le->le_t_sbt + 1) *
+			    le->le_t_sbt) : asbt;
+			le->le_deadline = first;
+			callout_reset_sbt_on(&le->le_callout, le->le_deadline,
+			    0, laminar_lane_replenish, le, le->le_cpu,
+			    C_ABSOLUTE | C_DIRECT_EXEC);
+		}
+		LAMINAR_TDQ_UNLOCK(tdq);
+		PROC_UNLOCK(target->td_proc);
+		return (0);
+	}
 	case LAMIOC_STATS: {
 		struct lam_lane_stats *s = (struct lam_lane_stats *)data;
 		struct laminar_lane_entity *le = td_get_sched(td)->ts_lane;
@@ -5272,6 +5680,492 @@ laminar_lane_dev_init(void *arg __unused)
 SYSINIT(laminar_lane_dev, SI_SUB_DRIVERS, SI_ORDER_ANY,
     laminar_lane_dev_init, NULL);
 
+/*
+ * /dev/laminar-ctl: capability-gated (root:_moderamen 0660) policy cdev
+ * holding cdevpriv-scoped jail WFQ weight, CPU bias, and power posture
+ * leases (5-10 s TTL sweep + immediate cdevpriv destructor revert).
+ */
+#define	LAM_CTL_MAX_JAIL_LEASES		128
+#define	LAM_CTL_MAX_POSTURE_LEASES	32
+
+enum lam_jail_lease_kind {
+	LAM_JAIL_LEASE_NONE = 0,
+	LAM_JAIL_LEASE_WEIGHT = 1,
+	LAM_JAIL_LEASE_CPUBIAS = 2,
+};
+
+struct lam_ctl_priv {
+	uint64_t	lcp_gen;
+};
+
+struct lam_ctl_jail_lease {
+	bool			active;
+	enum lam_jail_lease_kind kind;
+	void			*priv;
+	int			pr_id;
+	uint64_t		jail_gen;
+	char			jail_name[LAMINAR_JAIL_NAME_MAX];
+	uint32_t		value;
+	sbintime_t		expires_sbt;
+};
+
+struct lam_ctl_posture_lease {
+	bool		active;
+	void		*priv;
+	int		posture;
+	uint32_t	activation_source;
+	sbintime_t	expires_sbt;
+};
+
+static struct mtx lam_ctl_mtx;
+MTX_SYSINIT(lam_ctl_mtx, &lam_ctl_mtx, "lam_ctl", MTX_DEF);
+static struct callout lam_ctl_callout;
+static bool lam_ctl_ready = false;
+static struct lam_ctl_jail_lease lam_ctl_jail_leases[LAM_CTL_MAX_JAIL_LEASES];
+static struct lam_ctl_posture_lease
+    lam_ctl_posture_leases[LAM_CTL_MAX_POSTURE_LEASES];
+
+static void
+lam_ctl_apply_jail_locked(int pr_id, enum lam_jail_lease_kind kind)
+{
+	struct laminar_prison *lpr;
+	uint32_t eff;
+	bool found = false;
+	int i;
+
+	mtx_assert(&lam_ctl_mtx, MA_OWNED);
+	lpr = laminar_prison_lookup(pr_id);
+	if (lpr == NULL)
+		return;
+	if (kind == LAM_JAIL_LEASE_WEIGHT) {
+		eff = atomic_load_int(&lpr->lpr_base_weight);
+		if (eff == 0)
+			eff = LAMINAR_NICE_0_WEIGHT;
+		for (i = 0; i < LAM_CTL_MAX_JAIL_LEASES; i++) {
+			if (lam_ctl_jail_leases[i].active &&
+			    lam_ctl_jail_leases[i].kind ==
+			    LAM_JAIL_LEASE_WEIGHT &&
+			    lam_ctl_jail_leases[i].pr_id == pr_id) {
+				eff = lam_ctl_jail_leases[i].value;
+				found = true;
+			}
+		}
+		if (found && eff > LAMINAR_WEIGHT_TIER_U0 &&
+		    atomic_load_int(&lpr->lpr_protected_s1) == 0)
+			eff = LAMINAR_WEIGHT_TIER_U0;
+		atomic_store_int(&lpr->lpr_weight, eff);
+	} else if (kind == LAM_JAIL_LEASE_CPUBIAS) {
+		eff = LAMINAR_CPUBIAS_DEFAULT;
+		for (i = 0; i < LAM_CTL_MAX_JAIL_LEASES; i++) {
+			if (lam_ctl_jail_leases[i].active &&
+			    lam_ctl_jail_leases[i].kind ==
+			    LAM_JAIL_LEASE_CPUBIAS &&
+			    lam_ctl_jail_leases[i].pr_id == pr_id) {
+				eff = lam_ctl_jail_leases[i].value;
+			}
+		}
+		atomic_store_int(&lpr->lpr_cpubias, eff);
+	}
+}
+
+static void lam_ctl_ttl_sweep(void *arg __unused);
+
+static void
+lam_ctl_recompute_locked(sbintime_t now)
+{
+	sbintime_t next_exp = 0;
+	int max_lease = -1, base, eff, i;
+	bool any = false;
+
+	mtx_assert(&lam_ctl_mtx, MA_OWNED);
+	for (i = 0; i < LAM_CTL_MAX_JAIL_LEASES; i++) {
+		struct lam_ctl_jail_lease *jl = &lam_ctl_jail_leases[i];
+
+		if (!jl->active)
+			continue;
+		if (jl->expires_sbt <= now) {
+			int pid = jl->pr_id;
+			enum lam_jail_lease_kind kind = jl->kind;
+			jl->active = false;
+			lam_ctl_apply_jail_locked(pid, kind);
+			continue;
+		}
+		any = true;
+		if (next_exp == 0 || jl->expires_sbt < next_exp)
+			next_exp = jl->expires_sbt;
+	}
+	for (i = 0; i < LAM_CTL_MAX_POSTURE_LEASES; i++) {
+		struct lam_ctl_posture_lease *pl = &lam_ctl_posture_leases[i];
+
+		if (!pl->active)
+			continue;
+		if (pl->expires_sbt <= now) {
+			pl->active = false;
+			continue;
+		}
+		any = true;
+		if (next_exp == 0 || pl->expires_sbt < next_exp)
+			next_exp = pl->expires_sbt;
+		if (pl->posture > max_lease)
+			max_lease = pl->posture;
+	}
+
+	base = atomic_load_int(&laminar_power_policy);
+	eff = (max_lease > base) ? max_lease : base;
+	if (eff < 0)
+		eff = 0;
+	if (eff > LAMINAR_POSTURE_MAX)
+		eff = LAMINAR_POSTURE_MAX;
+	laminar_apply_table_knobs(eff);
+
+	if (lam_ctl_ready) {
+		if (any && next_exp > now)
+			callout_reset_sbt(&lam_ctl_callout, next_exp, 0,
+			    lam_ctl_ttl_sweep, NULL, C_ABSOLUTE);
+		else
+			callout_stop(&lam_ctl_callout);
+	}
+}
+
+static void
+lam_ctl_ttl_sweep(void *arg __unused)
+{
+
+	mtx_assert(&lam_ctl_mtx, MA_OWNED);
+	lam_ctl_recompute_locked(sbinuptime());
+}
+
+static void
+laminar_recompute_effective_posture(void)
+{
+
+	mtx_lock(&lam_ctl_mtx);
+	lam_ctl_recompute_locked(sbinuptime());
+	mtx_unlock(&lam_ctl_mtx);
+}
+
+static void
+laminar_ctl_priv_dtor(void *data)
+{
+	int i;
+
+	mtx_lock(&lam_ctl_mtx);
+	for (i = 0; i < LAM_CTL_MAX_JAIL_LEASES; i++) {
+		struct lam_ctl_jail_lease *jl = &lam_ctl_jail_leases[i];
+
+		if (jl->active && jl->priv == data) {
+			int pid = jl->pr_id;
+			enum lam_jail_lease_kind kind = jl->kind;
+			jl->active = false;
+			lam_ctl_apply_jail_locked(pid, kind);
+		}
+	}
+	for (i = 0; i < LAM_CTL_MAX_POSTURE_LEASES; i++) {
+		if (lam_ctl_posture_leases[i].active &&
+		    lam_ctl_posture_leases[i].priv == data)
+			lam_ctl_posture_leases[i].active = false;
+	}
+	lam_ctl_recompute_locked(sbinuptime());
+	mtx_unlock(&lam_ctl_mtx);
+	free(data, M_LAMINAR);
+}
+
+static struct lam_ctl_priv *
+laminar_ctl_get_priv(void)
+{
+	struct lam_ctl_priv *priv;
+
+	if (devfs_get_cdevpriv((void **)&priv) == 0)
+		return (priv);
+	priv = malloc(sizeof(*priv), M_LAMINAR, M_WAITOK | M_ZERO);
+	if (devfs_set_cdevpriv(priv, laminar_ctl_priv_dtor) != 0) {
+		free(priv, M_LAMINAR);
+		return (NULL);
+	}
+	return (priv);
+}
+
+static int
+lam_ctl_validate_jail_name(const char *raw, char *out, size_t out_sz)
+{
+	size_t n;
+
+	n = strnlen(raw, LAMINAR_JAIL_NAME_MAX);
+	if (n == 0 || n >= LAMINAR_JAIL_NAME_MAX || n >= out_sz)
+		return (EINVAL);
+	memcpy(out, raw, n);
+	out[n] = '\0';
+	return (0);
+}
+
+static bool
+laminar_is_s1_fast(const struct prison *pr, const struct laminar_prison *lpr)
+{
+	if (pr == NULL || pr == &prison0 || pr->pr_id == 0)
+		return (false);
+	if (lpr == NULL)
+		return (false);
+	return (atomic_load_int(&lpr->lpr_protected_s1) != 0 ||
+	    atomic_load_int(&lpr->lpr_broker) != 0 ||
+	    atomic_load_int(&lpr->lpr_weight) >= LAMINAR_WEIGHT_TIER_S1);
+}
+
+static int
+lam_ctl_resolve_jail(const char *name, int32_t jid_hint, int *out_pr_id)
+{
+	struct prison *pr;
+	struct laminar_prison *lpr;
+
+	if (laminar_is_s1_jail_name(name))
+		return (EPERM);
+	sx_slock(&allprison_lock);
+	TAILQ_FOREACH(pr, &allprison, pr_list) {
+		bool matched;
+		mtx_lock(&pr->pr_mtx);
+		matched = (strcmp(pr->pr_name, name) == 0);
+		mtx_unlock(&pr->pr_mtx);
+		if (matched)
+			break;
+	}
+	if (pr == NULL) {
+		sx_sunlock(&allprison_lock);
+		return (ENOENT);
+	}
+	if (pr == &prison0 || pr->pr_id == 0) {
+		sx_sunlock(&allprison_lock);
+		return (EPERM);
+	}
+	if (jid_hint > 0 && pr->pr_id != jid_hint) {
+		sx_sunlock(&allprison_lock);
+		return (ENOENT);
+	}
+	lpr = laminar_prison_claim(pr->pr_id);
+	if (lpr == NULL) {
+		sx_sunlock(&allprison_lock);
+		return (ENOMEM);
+	}
+	if (laminar_is_protected_prison(pr, lpr)) {
+		atomic_store_int(&lpr->lpr_protected_s1, 1U);
+		sx_sunlock(&allprison_lock);
+		return (EPERM);
+	}
+	*out_pr_id = pr->pr_id;
+	sx_sunlock(&allprison_lock);
+	return (0);
+}
+
+static int
+lam_ctl_upsert_jail_lease(void *priv, enum lam_jail_lease_kind kind,
+    int pr_id, uint64_t jail_gen, const char *name, uint32_t value,
+    uint32_t ttl_ms, bool clear)
+{
+	sbintime_t now, exp;
+	int i, free_idx = -1, match_idx = -1;
+
+	mtx_lock(&lam_ctl_mtx);
+	now = sbinuptime();
+	for (i = 0; i < LAM_CTL_MAX_JAIL_LEASES; i++) {
+		struct lam_ctl_jail_lease *jl = &lam_ctl_jail_leases[i];
+
+		if (jl->active && jl->priv == priv && jl->kind == kind &&
+		    jl->pr_id == pr_id && jl->jail_gen == jail_gen &&
+		    strcmp(jl->jail_name, name) == 0) {
+			match_idx = i;
+			break;
+		}
+		if (!jl->active && free_idx < 0)
+			free_idx = i;
+	}
+	if (clear) {
+		if (match_idx >= 0) {
+			lam_ctl_jail_leases[match_idx].active = false;
+			lam_ctl_apply_jail_locked(pr_id, kind);
+			lam_ctl_recompute_locked(now);
+		}
+		mtx_unlock(&lam_ctl_mtx);
+		return (0);
+	}
+	if (match_idx < 0) {
+		if (free_idx < 0) {
+			mtx_unlock(&lam_ctl_mtx);
+			return (ENOSPC);
+		}
+		match_idx = free_idx;
+	}
+	exp = now + (sbintime_t)ttl_ms * SBT_1MS;
+	lam_ctl_jail_leases[match_idx].active = true;
+	lam_ctl_jail_leases[match_idx].kind = kind;
+	lam_ctl_jail_leases[match_idx].priv = priv;
+	lam_ctl_jail_leases[match_idx].pr_id = pr_id;
+	lam_ctl_jail_leases[match_idx].jail_gen = jail_gen;
+	strlcpy(lam_ctl_jail_leases[match_idx].jail_name, name,
+	    LAMINAR_JAIL_NAME_MAX);
+	lam_ctl_jail_leases[match_idx].value = value;
+	lam_ctl_jail_leases[match_idx].expires_sbt = exp;
+	lam_ctl_apply_jail_locked(pr_id, kind);
+	lam_ctl_recompute_locked(now);
+	mtx_unlock(&lam_ctl_mtx);
+	return (0);
+}
+
+static int
+laminar_ctl_ioctl(struct cdev *dev __unused, u_long cmd, caddr_t data,
+    int fflag __unused, struct thread *td __unused)
+{
+	struct lam_ctl_priv *priv;
+	char jname[LAMINAR_JAIL_NAME_MAX];
+	int pr_id = 0, error;
+
+	priv = laminar_ctl_get_priv();
+	if (priv == NULL)
+		return (ENOMEM);
+
+	switch (cmd) {
+	case LAMIOC_SET_JAIL_WEIGHT: {
+		struct lam_jail_weight_req *r =
+		    (struct lam_jail_weight_req *)data;
+		bool clear;
+		uint32_t capped;
+
+		if (r->struct_size != sizeof(*r) || r->_reserved != 0 ||
+		    (r->flags & ~LAM_JAIL_REQ_CLEAR) != 0 || r->jail_gen == 0)
+			return (EINVAL);
+		error = lam_ctl_validate_jail_name(r->jail_name, jname,
+		    sizeof(jname));
+		if (error != 0)
+			return (error);
+		clear = (r->flags & LAM_JAIL_REQ_CLEAR) != 0;
+		if (!clear && (r->weight < LAMINAR_WEIGHT_MIN ||
+		    r->weight > LAMINAR_WEIGHT_MAX ||
+		    r->ttl_ms < LAMINAR_TTL_MIN_MS ||
+		    r->ttl_ms > LAMINAR_TTL_MAX_MS))
+			return (EINVAL);
+		error = lam_ctl_resolve_jail(jname, r->jid_hint, &pr_id);
+		if (error != 0)
+			return (error);
+		capped = (r->weight > LAMINAR_WEIGHT_TIER_U0) ?
+		    LAMINAR_WEIGHT_TIER_U0 : r->weight;
+		return (lam_ctl_upsert_jail_lease(priv, LAM_JAIL_LEASE_WEIGHT,
+		    pr_id, r->jail_gen, jname, capped, r->ttl_ms, clear));
+	}
+	case LAMIOC_SET_JAIL_CPUBIAS: {
+		struct lam_jail_cpubias_req *r =
+		    (struct lam_jail_cpubias_req *)data;
+		bool clear;
+
+		if (r->struct_size != sizeof(*r) || r->_reserved != 0 ||
+		    (r->flags & ~LAM_JAIL_REQ_CLEAR) != 0 || r->jail_gen == 0)
+			return (EINVAL);
+		error = lam_ctl_validate_jail_name(r->jail_name, jname,
+		    sizeof(jname));
+		if (error != 0)
+			return (error);
+		clear = (r->flags & LAM_JAIL_REQ_CLEAR) != 0;
+		if (!clear &&
+		    (r->cpubias > LAMINAR_CPUBIAS_PREFER_HOUSEKEEPING ||
+		    r->ttl_ms < LAMINAR_TTL_MIN_MS ||
+		    r->ttl_ms > LAMINAR_TTL_MAX_MS))
+			return (EINVAL);
+		error = lam_ctl_resolve_jail(jname, r->jid_hint, &pr_id);
+		if (error != 0)
+			return (error);
+		return (lam_ctl_upsert_jail_lease(priv, LAM_JAIL_LEASE_CPUBIAS,
+		    pr_id, r->jail_gen, jname, r->cpubias, r->ttl_ms, clear));
+	}
+	case LAMIOC_POSTURE_LEASE: {
+		struct lam_posture_lease_req *r =
+		    (struct lam_posture_lease_req *)data;
+		bool release;
+		sbintime_t now;
+		int i, match_idx = -1, free_idx = -1;
+
+		if (r->struct_size != sizeof(*r) || r->_reserved != 0 ||
+		    (r->flags & ~LAM_POSTURE_FLAG_RELEASE) != 0)
+			return (EINVAL);
+		release = (r->flags & LAM_POSTURE_FLAG_RELEASE) != 0;
+		if (!release) {
+			if (r->posture > LAMINAR_POSTURE_MAX ||
+			    (r->activation_source != LAMINAR_ACTIVATION_AUTO &&
+			    r->activation_source != LAMINAR_ACTIVATION_MANUAL) ||
+			    r->ttl_ms < LAMINAR_TTL_MIN_MS ||
+			    r->ttl_ms > LAMINAR_TTL_MAX_MS)
+				return (EINVAL);
+			if (r->activation_source == LAMINAR_ACTIVATION_AUTO &&
+			    atomic_load_int(&laminar_power_policy) <=
+			    LAMINAR_POSTURE_BATTERY_SAVER_MAX)
+				return (EPERM);
+		}
+		mtx_lock(&lam_ctl_mtx);
+		now = sbinuptime();
+		for (i = 0; i < LAM_CTL_MAX_POSTURE_LEASES; i++) {
+			struct lam_ctl_posture_lease *pl =
+			    &lam_ctl_posture_leases[i];
+
+			if (pl->active && pl->priv == priv) {
+				match_idx = i;
+				break;
+			}
+			if (!pl->active && free_idx < 0)
+				free_idx = i;
+		}
+		if (release) {
+			if (match_idx >= 0)
+				lam_ctl_posture_leases[match_idx].active = false;
+			lam_ctl_recompute_locked(now);
+			mtx_unlock(&lam_ctl_mtx);
+			return (0);
+		}
+		if (match_idx < 0) {
+			if (free_idx < 0) {
+				mtx_unlock(&lam_ctl_mtx);
+				return (ENOSPC);
+			}
+			match_idx = free_idx;
+		}
+		lam_ctl_posture_leases[match_idx].active = true;
+		lam_ctl_posture_leases[match_idx].priv = priv;
+		lam_ctl_posture_leases[match_idx].posture = (int)r->posture;
+		lam_ctl_posture_leases[match_idx].activation_source =
+		    r->activation_source;
+		lam_ctl_posture_leases[match_idx].expires_sbt =
+		    now + (sbintime_t)r->ttl_ms * SBT_1MS;
+		lam_ctl_recompute_locked(now);
+		mtx_unlock(&lam_ctl_mtx);
+		return (0);
+	}
+	default:
+		return (ENOTTY);
+	}
+}
+
+static struct cdevsw laminar_ctl_cdevsw = {
+	.d_version =	D_VERSION,
+	.d_ioctl =	laminar_ctl_ioctl,
+	.d_name =	"laminar-ctl",
+};
+
+static void
+laminar_ctl_dev_init(void *arg __unused)
+{
+	struct make_dev_args mda;
+	struct cdev *dev;
+
+	if (!laminar_is_active())
+		return;
+	callout_init_mtx(&lam_ctl_callout, &lam_ctl_mtx, 0);
+	lam_ctl_ready = true;
+	atomic_store_int(&laminar_effective_power_policy,
+	    atomic_load_int(&laminar_power_policy));
+	make_dev_args_init(&mda);
+	mda.mda_devsw = &laminar_ctl_cdevsw;
+	mda.mda_uid = UID_ROOT;
+	mda.mda_gid = 65059;	/* _moderamen */
+	mda.mda_mode = 0660;
+	(void)make_dev_s(&mda, &dev, "laminar-ctl");
+}
+SYSINIT(laminar_ctl_dev, SI_SUB_DRIVERS, SI_ORDER_ANY,
+    laminar_ctl_dev_init, NULL);
+
 static void
 sched_laminar_add(struct thread *td, int flags)
 {
@@ -5341,9 +6235,11 @@ sched_laminar_add(struct thread *td, int flags)
 			    TD_IS_IDLETHREAD(tdq->ltdq_curthread)) {
 				laminar_cp_skip_idle++;
 			} else {
+				struct thread *ctd = tdq->ltdq_curthread;
 				uint64_t floor =
 				    atomic_load_64(&tdq->ltdq_vtime);
 				uint64_t v = td_get_sched(td)->ts_vruntime;
+				bool lag_preempt = false;
 				/*
 				 * R-as-tolerance-band: extend the strict
 				 * fairness gate by R slices' worth of
@@ -5363,7 +6259,63 @@ sched_laminar_add(struct thread *td, int flags)
 				    LAMINAR_NICE_0_WEIGHT;
 				int now = ticks;
 
-				if (!lane_wake && v > floor + r_band) {
+				if (!lane_wake && ctd != NULL &&
+				    laminar_is_timeshare(ctd) &&
+				    !tdq->ltdq_owepreempt) {
+					struct td_sched *ts = td_get_sched(td);
+					struct td_sched *cts =
+					    td_get_sched(ctd);
+					struct prison *wpr =
+					    laminar_prison_of(td);
+					struct prison *cpr =
+					    laminar_prison_of(ctd);
+					bool w_s1 = laminar_is_s1_fast(wpr,
+					    wpr != NULL ?
+					    laminar_prison_lookup(wpr->pr_id) :
+					    NULL);
+					bool c_s1 = laminar_is_s1_fast(cpr,
+					    cpr != NULL ?
+					    laminar_prison_lookup(cpr->pr_id) :
+					    NULL);
+					uint64_t w_eff =
+					    laminar_compute_eff_weight(
+					    ts->ts_weight, wpr);
+					uint64_t c_eff =
+					    laminar_compute_eff_weight(
+					    cts->ts_weight, cpr);
+					bool ratio_ok = (c_eff >= w_eff * 4ULL) ||
+					    (w_s1 && !c_s1);
+					bool lag_ok = (v < cts->ts_vruntime);
+
+					if (ratio_ok && lag_ok) {
+						int win = imax(1, hz / 100);
+						if (now -
+						    tdq->ltdq_preempt_win_tick >=
+						    win) {
+							tdq->ltdq_preempt_win_tick =
+							    now;
+							tdq->ltdq_preempt_win_cnt =
+							    0;
+						}
+						if (laminar_preempt_burst_cap <= 0 ||
+						    tdq->ltdq_preempt_win_cnt <
+						    (u_int)laminar_preempt_burst_cap) {
+							tdq->ltdq_preempt_win_cnt++;
+							atomic_add_long(
+							    &laminar_wake_preemptions,
+							    1);
+							lag_preempt = true;
+						}
+					}
+				}
+				if (lag_preempt) {
+					tdq->ltdq_last_preempt = now;
+					tdq->ltdq_owepreempt = 1;
+					atomic_thread_fence_seq_cst();
+					ipi_cpu(cpu, IPI_PREEMPT);
+					laminar_cp_ipi++;
+					sent_cost_ipi = true;
+				} else if (!lane_wake && v > floor + r_band) {
 					laminar_cp_skip_v++;
 				} else if (!lane_wake &&
 				    now - tdq->ltdq_last_preempt <
@@ -5386,6 +6338,47 @@ sched_laminar_add(struct thread *td, int flags)
 		if (!sent_cost_ipi)
 			tdq_notify(tdq, lowpri);
 	} else if ((flags & SRQ_YIELDING) == 0) {
+		struct thread *ctd = tdq->ltdq_curthread;
+
+		if (laminar_is_timeshare(td) && ctd != NULL &&
+		    !TD_IS_IDLETHREAD(ctd) && laminar_is_timeshare(ctd) &&
+		    ctd->td_lock == LAMINAR_TDQ_LOCKPTR(tdq)) {
+			struct td_sched *ts = td_get_sched(td);
+			struct td_sched *cts = td_get_sched(ctd);
+			struct prison *wpr = laminar_prison_of(td);
+			struct prison *cpr = laminar_prison_of(ctd);
+			bool w_s1 = laminar_is_s1_fast(wpr,
+			    wpr != NULL ? laminar_prison_lookup(wpr->pr_id) :
+			    NULL);
+			bool c_s1 = laminar_is_s1_fast(cpr,
+			    cpr != NULL ? laminar_prison_lookup(cpr->pr_id) :
+			    NULL);
+			uint64_t w_eff = laminar_compute_eff_weight(
+			    ts->ts_weight, wpr);
+			uint64_t c_eff = laminar_compute_eff_weight(
+			    cts->ts_weight, cpr);
+			bool ratio_ok = (c_eff >= w_eff * 4ULL) ||
+			    (w_s1 && !c_s1);
+			bool lag_ok = (ts->ts_vruntime < cts->ts_vruntime);
+
+			if (ratio_ok && lag_ok) {
+				int win = imax(1, hz / 100);
+				int now = ticks;
+
+				if (now - tdq->ltdq_preempt_win_tick >= win) {
+					tdq->ltdq_preempt_win_tick = now;
+					tdq->ltdq_preempt_win_cnt = 0;
+				}
+				if (laminar_preempt_burst_cap <= 0 ||
+				    tdq->ltdq_preempt_win_cnt <
+				    (u_int)laminar_preempt_burst_cap) {
+					tdq->ltdq_preempt_win_cnt++;
+					atomic_add_long(
+					    &laminar_wake_preemptions, 1);
+					ast_sched_locked(ctd, TDA_SCHED);
+				}
+			}
+		}
 		/*
 		 * Local lane wake (the common case: the replenishment
 		 * callout is pinned to the entity's CPU): force the AST on
@@ -5398,7 +6391,6 @@ sched_laminar_add(struct thread *td, int flags)
 		    !td_get_sched(td)->ts_lane->le_throttled) {
 			struct laminar_lane_entity *wle =
 			    td_get_sched(td)->ts_lane;
-			struct thread *ctd = tdq->ltdq_curthread;
 
 			/*
 			 * K-a: restore the inheritance band after a
