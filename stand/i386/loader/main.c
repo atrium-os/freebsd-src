@@ -125,7 +125,8 @@ main(void)
 	bios_getmem();
 
 #if defined(LOADER_BZIP2_SUPPORT) || \
-    defined(LOADER_GPT_SUPPORT) || defined(LOADER_ZFS_SUPPORT)
+    defined(LOADER_GPT_SUPPORT) || defined(LOADER_ZFS_SUPPORT) || \
+    defined(ATRIUM_FDE_SUPPORT)
 	if (high_heap_size > 0) {
 		heap_top = PTOV(high_heap_base + high_heap_size);
 		heap_bottom = PTOV(high_heap_base);

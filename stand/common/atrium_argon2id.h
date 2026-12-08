@@ -19,6 +19,17 @@
 #define	ATRIUM_ARGON2_MAX_TIME		16U
 #define	ATRIUM_ARGON2_LANES		1U
 
+typedef void *(*atrium_argon2_alloc_fn)(size_t bytes);
+typedef void (*atrium_argon2_free_fn)(void *ptr, size_t bytes);
+
+/*
+ * Register an optional block-memory allocator for environments with a bounded
+ * standard malloc heap (e.g., UEFI loader EFI_BOOT_SERVICES.AllocatePages).
+ * Passing NULL for either callback restores default calloc()/free().
+ */
+void	atrium_argon2_set_allocator(atrium_argon2_alloc_fn alloc_fn,
+	    atrium_argon2_free_fn free_fn);
+
 /*
  * Compute Argon2id per RFC 9106 (lanes strictly constrained to 1 for FDE
  * standalone use via atrium_fde_argon2id(), or general p=1..=4 for KATs

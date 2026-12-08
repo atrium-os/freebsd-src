@@ -386,6 +386,22 @@ store_block_le(uint8_t bytes[1024], const struct argon_block *b)
 		store64_le(bytes + i * 8, b->v[i]);
 }
 
+static atrium_argon2_alloc_fn argon2_alloc_fn = NULL;
+static atrium_argon2_free_fn argon2_free_fn = NULL;
+
+void
+atrium_argon2_set_allocator(atrium_argon2_alloc_fn alloc_fn,
+    atrium_argon2_free_fn free_fn)
+{
+	if (alloc_fn != NULL && free_fn != NULL) {
+		argon2_alloc_fn = alloc_fn;
+		argon2_free_fn = free_fn;
+	} else {
+		argon2_alloc_fn = NULL;
+		argon2_free_fn = NULL;
+	}
+}
+
 int
 atrium_argon2id_raw(const uint8_t *pwd, size_t pwd_len,
     const uint8_t *salt, size_t salt_len,
@@ -396,6 +412,7 @@ atrium_argon2id_raw(const uint8_t *pwd, size_t pwd_len,
 	struct argon_block *mem = NULL;
 	struct argon_block zero_block, input_block, addr_block;
 	uint8_t h0[64], seed_buf[72], blk_bytes[1024];
+	int used_custom = 0;
 
 	if (out == NULL || out_len < 4U || out_len > 64U)
 		return (EINVAL);
@@ -414,8 +431,16 @@ atrium_argon2id_raw(const uint8_t *pwd, size_t pwd_len,
 		return (EINVAL);
 	uint32_t lane_length = segment_length * 4U;
 	uint32_t total_blocks = lane_length * parallelism;
+	size_t mem_bytes = (size_t)total_blocks * sizeof(*mem);
+	if (total_blocks == 0 || mem_bytes / sizeof(*mem) != total_blocks)
+		return (EINVAL);
 
-	mem = calloc(total_blocks, sizeof(*mem));
+	if (argon2_alloc_fn != NULL && argon2_free_fn != NULL) {
+		mem = argon2_alloc_fn(mem_bytes);
+		used_custom = 1;
+	} else {
+		mem = calloc(total_blocks, sizeof(*mem));
+	}
 	if (mem == NULL)
 		return (ENOMEM);
 
@@ -520,8 +545,11 @@ atrium_argon2id_raw(const uint8_t *pwd, size_t pwd_len,
 	argon_bzero(h0, sizeof(h0));
 	argon_bzero(seed_buf, sizeof(seed_buf));
 	argon_bzero(blk_bytes, sizeof(blk_bytes));
-	argon_bzero(mem, (size_t)total_blocks * sizeof(*mem));
-	free(mem);
+	argon_bzero(mem, mem_bytes);
+	if (used_custom)
+		argon2_free_fn(mem, mem_bytes);
+	else
+		free(mem);
 	return (0);
 }
 

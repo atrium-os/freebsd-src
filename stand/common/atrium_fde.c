@@ -27,6 +27,7 @@
 
 #include "atrium_boot_manifest.h"
 #include "atrium_fde.h"
+#include "atrium_argon2id.h"
 
 #ifdef _STANDALONE
 
@@ -187,6 +188,36 @@ fde_efi_rng(void *ctx __unused, uint8_t *out, size_t len)
 	}
 	return (0);
 }
+
+static void *
+fde_efi_argon_alloc(size_t bytes)
+{
+	EFI_PHYSICAL_ADDRESS addr = 0;
+	UINTN pages;
+
+	if (bytes == 0 || BS == NULL || !boot_services_active)
+		return (NULL);
+	pages = EFI_SIZE_TO_PAGES(bytes);
+	if (EFI_ERROR(BS->AllocatePages(AllocateAnyPages, EfiLoaderData,
+	    pages, &addr)))
+		return (NULL);
+	if (addr == 0 || (uint64_t)addr > (uint64_t)UINTPTR_MAX - bytes) {
+		BS->FreePages(addr, pages);
+		return (NULL);
+	}
+	void *p = (void *)(uintptr_t)addr;
+	memset(p, 0, bytes);
+	return (p);
+}
+
+static void
+fde_efi_argon_free(void *ptr, size_t bytes)
+{
+	if (ptr == NULL || bytes == 0 || BS == NULL || !boot_services_active)
+		return;
+	BS->FreePages((EFI_PHYSICAL_ADDRESS)(uintptr_t)ptr,
+	    EFI_SIZE_TO_PAGES(bytes));
+}
 #endif /* EFI */
 
 static int
@@ -272,12 +303,16 @@ atrium_fde_unlock(void)
 {
 	struct atrium_fde_hdr hdr;
 	struct atrium_fde_hwm hwm;
-	uint8_t *hdr_raw = NULL, *pol_raw = NULL;
-	size_t pol_len = 0;
+	uint8_t *hdr_raw = NULL;
 	uint8_t fde_mk[32], k_hdr[32], raw_rec[16];
 	char input[160];
 	uint32_t kbuf_flags = 0;
-	int used_bak = 0, unlocked = 0, has_tpm_slot = 0, has_pin_slot = 0;
+	int used_bak = 0, unlocked = 0;
+#ifdef EFI
+	uint8_t *pol_raw = NULL;
+	size_t pol_len = 0;
+	int has_tpm_slot = 0, has_pin_slot = 0;
+#endif
 	int has_pw_slot = 0, has_rec_slot = 0;
 	int rc;
 
@@ -300,11 +335,17 @@ atrium_fde_unlock(void)
 	if (used_bak)
 		printf("fde: recovered header from /boot/fde.hdr.bak\n");
 
+#ifdef EFI
+	atrium_argon2_set_allocator(fde_efi_argon_alloc, fde_efi_argon_free);
+#endif
+
 	for (uint8_t i = 0; i < hdr.nslots; i++) {
 		if (hdr.slots[i].slot_type == ATRIUM_FDE_SLOT_TPM2) {
+#ifdef EFI
 			has_tpm_slot = 1;
 			if ((hdr.slots[i].slot_flags & ATRIUM_FDE_SLOT_TPM_PIN_REQUIRED) != 0)
 				has_pin_slot = 1;
+#endif
 		} else if (hdr.slots[i].slot_type == ATRIUM_FDE_SLOT_PASSPHRASE) {
 			has_pw_slot = 1;
 		} else if (hdr.slots[i].slot_type == ATRIUM_FDE_SLOT_RECOVERY) {
@@ -387,9 +428,15 @@ atrium_fde_unlock(void)
 				for (uint8_t i = 0; i < hdr.nslots && !unlocked; i++) {
 					if (hdr.slots[i].slot_type != ATRIUM_FDE_SLOT_RECOVERY)
 						continue;
-					if (atrium_fde_unwrap_passphrase_slot(&hdr,
+					int urc = atrium_fde_unwrap_passphrase_slot(&hdr,
 					    &hdr.slots[i], raw_rec, sizeof(raw_rec),
-					    fde_mk) == 0 &&
+					    fde_mk);
+					if (urc == ENOMEM) {
+						printf("fde: insufficient memory for Argon2id (%u KiB)\n",
+						    (unsigned)hdr.slots[i].argon2_mem_kib);
+						continue;
+					}
+					if (urc == 0 &&
 					    atrium_fde_verify_hdr(hdr_raw, &hdr,
 					    fde_mk, k_hdr) == 0) {
 						unlocked = 1;
@@ -405,9 +452,15 @@ atrium_fde_unlock(void)
 				for (uint8_t i = 0; i < hdr.nslots && !unlocked; i++) {
 					if (hdr.slots[i].slot_type != ATRIUM_FDE_SLOT_PASSPHRASE)
 						continue;
-					if (atrium_fde_unwrap_passphrase_slot(&hdr,
+					int urc = atrium_fde_unwrap_passphrase_slot(&hdr,
 					    &hdr.slots[i], (const uint8_t *)input, ilen,
-					    fde_mk) == 0 &&
+					    fde_mk);
+					if (urc == ENOMEM) {
+						printf("fde: insufficient memory for Argon2id (%u KiB)\n",
+						    (unsigned)hdr.slots[i].argon2_mem_kib);
+						continue;
+					}
+					if (urc == 0 &&
 					    atrium_fde_verify_hdr(hdr_raw, &hdr,
 					    fde_mk, k_hdr) == 0) {
 						unlocked = 1;
@@ -492,6 +545,7 @@ atrium_fde_unlock(void)
 	printf("fde: unlocked (%s, %u volume(s), nv_hwm=%ju)\n",
 	    fde_posture_str, (unsigned)hdr.nvols, (uintmax_t)hwm.nv_counter);
 
+	atrium_argon2_set_allocator(NULL, NULL);
 	atrium_fde_bzero(fde_mk, sizeof(fde_mk));
 	atrium_fde_bzero(k_hdr, sizeof(k_hdr));
 	atrium_fde_bzero(hdr_raw, ATRIUM_FDE_HDR_SIZE);
@@ -499,6 +553,7 @@ atrium_fde_unlock(void)
 	return (0);
 
 fail:
+	atrium_argon2_set_allocator(NULL, NULL);
 	atrium_fde_bzero(fde_mk, sizeof(fde_mk));
 	atrium_fde_bzero(k_hdr, sizeof(k_hdr));
 	atrium_fde_bzero(&fde_staged_kbuf, sizeof(fde_staged_kbuf));

@@ -52,8 +52,11 @@ static uint8_t b_bios_probed;
 
 /*
  * The minimum amount of memory to reserve in bios_extmem for the heap.
+ * Prefer 96 MiB when ample low-4G extended memory is available so standalone
+ * Argon2id (64 MiB default) fits cleanly inside the BIOS loader heap.
  */
 #define	HEAP_MIN	(64 * 1024 * 1024)
+#define	HEAP_FDE_PREF	(96 * 1024 * 1024)
 
 /*
  * Products in this list need quirks to detect
@@ -140,11 +143,13 @@ bios_getmem(void)
 
 			/*
 			 * To make maximum space for the kernel and the modules,
-			 * set heap to use highest HEAP_MIN bytes below 4GB.
+			 * set heap to use highest want bytes below 4GB.
 			 */
-			if (high_heap_base < smap.base && size >= HEAP_MIN) {
-				high_heap_base = smap.base + size - HEAP_MIN;
-				high_heap_size = HEAP_MIN;
+			uint64_t want = (size >= HEAP_FDE_PREF + (64ULL * 1024 * 1024))
+			    ? HEAP_FDE_PREF : HEAP_MIN;
+			if (high_heap_base < smap.base && size >= want) {
+				high_heap_base = smap.base + size - want;
+				high_heap_size = (uint32_t)want;
 			}
 		}
 	} while (v86.ebx != 0);
