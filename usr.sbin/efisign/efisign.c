@@ -354,11 +354,11 @@ magic(PKCS7 *pkcs7, const char *digest, size_t digest_len,
 	s = ASN1_STRING_new();
 	/* s takes ownership of buf. */
 	ASN1_STRING_set0(s, buf, len);
+	buf = NULL;
 	ASN1_TYPE_set(t, V_ASN1_SEQUENCE, s);
 
 	PKCS7_set0_type_other(pkcs7->d.sign->contents, nid, t);
 
-	free(buf);
 	NCONF_free(cnf);
 	BIO_free(bio);
 	free(magic_conf);
