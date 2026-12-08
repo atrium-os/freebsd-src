@@ -33,8 +33,32 @@
 
 static struct tessera_fde_keybuf fde_staged_kbuf;
 static bool fde_unlocked = false;
+static bool fde_unlock_done = false;
 static bool fde_required = false;
 static char fde_posture_str[16] = "none";
+
+#ifdef EFI
+static bool
+fde_slot_token_ok(const char *s)
+{
+	size_t i, len;
+
+	if (s == NULL || s[0] == '\0')
+		return (false);
+	len = strlen(s);
+	if (len > 64)
+		return (false);
+	for (i = 0; i < len; i++) {
+		unsigned char c = (unsigned char)s[i];
+		if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+		    (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'))
+			return (false);
+		if (c == '.' && i + 1 < len && s[i + 1] == '.')
+			return (false);
+	}
+	return (true);
+}
+#endif
 
 bool
 atrium_fde_is_active(void)
@@ -316,6 +340,9 @@ atrium_fde_unlock(void)
 	int has_pw_slot = 0, has_rec_slot = 0;
 	int rc;
 
+	if (fde_unlock_done)
+		return (0);
+
 	atrium_fde_bzero(fde_mk, sizeof(fde_mk));
 	atrium_fde_bzero(k_hdr, sizeof(k_hdr));
 	atrium_fde_bzero(&fde_staged_kbuf, sizeof(fde_staged_kbuf));
@@ -326,6 +353,7 @@ atrium_fde_unlock(void)
 	rc = fde_load_and_parse_hdr(&hdr_raw, &hdr, &used_bak);
 	if (rc == ENOENT) {
 		fde_extend_pcr11_posture("none");
+		fde_unlock_done = true;
 		return (0);
 	}
 	if (rc != 0) {
@@ -360,7 +388,17 @@ atrium_fde_unlock(void)
 			.rng = fde_efi_rng,
 			.ctx = NULL,
 		};
-		if (fde_read_bounded_file("/boot/boot.policy", &pol_raw, &pol_len) != 0) {
+		int pol_rc = ENOENT;
+		const char *kern = getenv("kernel");
+		if (fde_slot_token_ok(kern)) {
+			char spath[128];
+			snprintf(spath, sizeof(spath), "/boot/%s/boot.policy", kern);
+			pol_rc = fde_read_bounded_file(spath, &pol_raw, &pol_len);
+		}
+		if (pol_rc != 0)
+			pol_rc = fde_read_bounded_file("/boot/boot.policy",
+			    &pol_raw, &pol_len);
+		if (pol_rc != 0) {
 			printf("fde: missing /boot/boot.policy for TPM2 unlock\n");
 		} else if (!has_pin_slot) {
 			for (uint8_t i = 0; i < hdr.nslots && !unlocked; i++) {
@@ -542,6 +580,7 @@ atrium_fde_unlock(void)
 
 	fde_extend_pcr11_posture(fde_posture_str);
 	fde_unlocked = true;
+	fde_unlock_done = true;
 	printf("fde: unlocked (%s, %u volume(s), nv_hwm=%ju)\n",
 	    fde_posture_str, (unsigned)hdr.nvols, (uintmax_t)hwm.nv_counter);
 

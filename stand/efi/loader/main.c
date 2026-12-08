@@ -93,7 +93,14 @@ atrium_efi_autoload(void)
 	err = efi_autoload();
 	if (err != 0)
 		return (err);
-	return (atrium_boot_pre_exec_check());
+	err = atrium_boot_pre_exec_check();
+	if (err != 0)
+		return (err);
+#ifdef ATRIUM_FDE_SUPPORT
+	return (atrium_fde_unlock());
+#else
+	return (0);
+#endif
 }
 #endif
 
@@ -1671,15 +1678,12 @@ main(int argc, CHAR16 *argv[])
 			return (EFI_NOT_FOUND);
 
 #ifdef ATRIUM_BOOT_MANIFEST
+	/*
+	 * Defer manifest activation and FDE unlock until atrium_efi_autoload()
+	 * after config.lua has loaded nextboot.conf / loader.conf.d/atrium-ab.conf,
+	 * so A/B slot manifests (PCR 9) and per-slot boot.policy match.
+	 */
 	efi_atrium_secure_boot_init();
-	if (atrium_boot_init() != 0 && atrium_boot_failed()) {
-		printf("Atrium boot manifest verification failed; halting boot.\n");
-		return (EFI_SECURITY_VIOLATION);
-	}
-	if (atrium_fde_unlock() != 0) {
-		printf("Atrium FDE unlock failed; halting boot.\n");
-		return (EFI_SECURITY_VIOLATION);
-	}
 #endif
 
 	autoload_font(false);	/* Set up the font list for console. */
