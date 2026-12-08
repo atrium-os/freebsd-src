@@ -41,8 +41,56 @@
 
 enum {
         KEYBUF_TYPE_NONE,
-        KEYBUF_TYPE_GELI
+        KEYBUF_TYPE_GELI,
+        KEYBUF_TYPE_TESSERA_FDE
 };
+
+/*
+ * Tessera FDE loader-to-kernel handoff (docs/spec/tessera-fde.md §3.3).
+ * Stored inside keybuf_ent.ke_data when ke_type == KEYBUF_TYPE_TESSERA_FDE.
+ */
+#define TESSERA_FDE_KBUF_MAGIC          "TESSFDE1"
+#define TESSERA_FDE_KBUF_VERSION        1U
+#define TESSERA_FDE_KBUF_MAX_VOLS       4U
+
+#define TESSERA_FDE_ROLE_ROOT           1U
+#define TESSERA_FDE_ROLE_ROOT_A         2U
+#define TESSERA_FDE_ROLE_ROOT_B         3U
+#define TESSERA_FDE_ROLE_DATA           4U
+
+#define TESSERA_FDE_KBUF_ROOT_REQUIRED  (1U << 0)
+#define TESSERA_FDE_KBUF_RECOVERED      (1U << 1)
+#define TESSERA_FDE_KBUF_TPM_UNLOCKED   (1U << 2)
+#define TESSERA_FDE_KBUF_TPM_PIN        (1U << 3)
+
+struct tessera_fde_kbuf_vol {
+        uint8_t  role;
+        uint8_t  pad[7];
+        uint8_t  uuid[16];
+        uint8_t  key_id[16];
+        uint64_t high_water;
+};
+
+struct tessera_fde_keybuf {
+        uint8_t  magic[8];      /* "TESSFDE1" */
+        uint32_t version;       /* 1 */
+        uint32_t flags;         /* TESSERA_FDE_KBUF_* */
+        uint8_t  fde_key_id[16];
+        uint8_t  fde_mk[32];
+        uint8_t  enc_suite;     /* 1=XAES-256-GCM, 2=XChaCha20-Poly1305 */
+        uint8_t  nvols;         /* 1..=4 */
+        uint8_t  pad[6];
+        struct tessera_fde_kbuf_vol vols[TESSERA_FDE_KBUF_MAX_VOLS];
+};
+
+#ifndef __cplusplus
+_Static_assert(sizeof(struct tessera_fde_kbuf_vol) == 48,
+    "tessera_fde_kbuf_vol must be 48 bytes");
+_Static_assert(sizeof(struct tessera_fde_keybuf) == 264,
+    "tessera_fde_keybuf must be 264 bytes");
+_Static_assert(sizeof(struct tessera_fde_keybuf) <= MAX_KEY_BYTES,
+    "tessera_fde_keybuf must fit in keybuf_ent.ke_data");
+#endif
 
 struct keybuf_ent {
         unsigned int ke_type;

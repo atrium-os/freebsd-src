@@ -138,3 +138,6 @@ nodevice	snd_emu10kx
 nodevice	snd_es137x
 nodevice	snd_ich
 nodevice	snd_via8233
+
+# Built-in OpenSSL assembly OCF driver for sealed Tessera root FDE from sector 0.
+device		ossl

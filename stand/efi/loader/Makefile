@@ -133,8 +133,8 @@ HELP_FILENAME=	loader.help.efi
 # Always add MI sources
 .include	"${BOOTSRC}/loader.mk"
 
-CFLAGS+=	-DATRIUM_BOOT_MANIFEST -I${SRCTOP}/contrib/bearssl/inc
-SRCS+=		atrium_boot_manifest.c
+CFLAGS+=	-DATRIUM_BOOT_MANIFEST -DATRIUM_FDE_SUPPORT -I${SRCTOP}/contrib/bearssl/inc
+SRCS+=		atrium_boot_manifest.c atrium_fde.c atrium_fde_tpm.c
 .if ${MK_LOADER_VERIEXEC} == "no" || ${MK_BEARSSL} == "no"
 .PATH:		${SRCTOP}/contrib/bearssl/src
 CFLAGS+=	-I${SRCTOP}/contrib/bearssl/src ${NO_WDEPRECATED_NON_PROTOTYPE}

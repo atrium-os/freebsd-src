@@ -40,6 +40,7 @@
 #include <common/drv.h>
 
 #include "bootstrap.h"
+#include "atrium_fde.h"
 #include "common/bootargs.h"
 #include "libi386/libi386.h"
 #include <smbios.h>
@@ -263,6 +264,10 @@ main(void)
 	printf("\n%s", bootprog_info);
 
 	extract_currdev();		/* set $currdev and $loaddev */
+#ifdef ATRIUM_FDE_SUPPORT
+	if (atrium_fde_unlock() != 0)
+		panic("Atrium FDE unlock failed; halting boot.");
+#endif
 	autoload_font(true);
     
 	bios_getsmap();

@@ -49,6 +49,8 @@ SRCS+=		conf.c
 SRCS+=		gfx_bios.c
 SRCS+=		main.c
 SRCS+=		vers.c
+SRCS+=		atrium_fde.c
+CFLAGS+=	-DATRIUM_FDE_SUPPORT
 
 .if ${MK_LOADER_BIOS_TEXTONLY} == "no"
 SRCS+=		gfx_fb.c

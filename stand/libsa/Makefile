@@ -205,6 +205,11 @@ CFLAGS.zstdfs.c+= ${ZSTD_CFLAGS}
 .PATH: ${SYSDIR}/crypto/sha2
 SRCS+=		sha256c.c sha512c.c
 
+# Atrium Tessera FDE standalone crypto primitives
+.PATH: ${BOOTSRC}/common
+SRCS+=		atrium_argon2id.c atrium_xchacha.c atrium_fde_hdr.c
+CFLAGS+=	-I${BOOTSRC}/common
+
 .PATH: ${SYSDIR}/crypto
 SRCS+=		md5c.c
 CFLAGS.md5c.c+= -DSTANDALONE_SMALL

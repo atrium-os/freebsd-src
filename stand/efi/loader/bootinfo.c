@@ -54,6 +54,9 @@
 #ifdef EFI
 #include "loader_efi.h"
 #include "gfx_fb.h"
+#ifdef ATRIUM_BOOT_MANIFEST
+#include "atrium_boot_manifest.h"
+#endif
 #endif
 
 #if defined(LOADER_FDT_SUPPORT)
@@ -63,6 +66,7 @@
 #ifdef LOADER_GELI_SUPPORT
 #include "geliboot.h"
 #endif
+#include "atrium_fde.h"
 
 static int
 bi_getboothowto(char *kargs)
@@ -434,7 +438,16 @@ bi_load(char *args, vm_offset_t *modulep, vm_offset_t *kernendp, bool exit_bs)
 	envp = addr;
 	addr = md_copyenv(addr);
 #ifdef EFI
-	efi_tpm_measure_boot();
+#ifdef ATRIUM_BOOT_MANIFEST
+	/*
+	 * Atrium's verified boot.manifest owns PCR 9 (measured once via
+	 * efi_tpm_measure_pcr9). Skip upstream's per-segment PCR 9 extension
+	 * when a boot manifest is active so PCR 9 remains deterministic for
+	 * PolicyAuthorize / boot-post.policy.
+	 */
+	if (!atrium_boot_manifest_active())
+#endif
+		efi_tpm_measure_boot();
 #endif
 
 	/* Pad to a page boundary. */
@@ -484,6 +497,9 @@ bi_load(char *args, vm_offset_t *modulep, vm_offset_t *kernendp, bool exit_bs)
 #endif
 #ifdef LOADER_GELI_SUPPORT
 	geli_export_key_metadata(kfp);
+#endif
+#ifdef ATRIUM_FDE_SUPPORT
+	atrium_fde_export_key_metadata(kfp);
 #endif
 #ifdef EFI
 	bi_load_efi_data(kfp, exit_bs);

@@ -41,6 +41,7 @@
 #ifdef LOADER_GELI_SUPPORT
 #include "geliboot.h"
 #endif
+#include "atrium_fde.h"
 
 /*
  * Check to see if this CPU supports long mode.
@@ -155,6 +156,9 @@ bi_load64(char *args, vm_offset_t *modulep,
         bios_addsmapdata(kfp);
 #ifdef LOADER_GELI_SUPPORT
     geli_export_key_metadata(kfp);
+#endif
+#ifdef ATRIUM_FDE_SUPPORT
+    atrium_fde_export_key_metadata(kfp);
 #endif
     bi_load_vbe_data(kfp);
 

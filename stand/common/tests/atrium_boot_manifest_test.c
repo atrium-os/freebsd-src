@@ -323,6 +323,8 @@ test_forbidden_and_unlisted_tunables_refused(void)
 		"security",
 		"security.bsd.see_other_uids",
 		"vfs.root.mountfrom",
+		"atrium.fde.disable",
+		"ATRIUM.FDE.UNLOCK",
 		"evil_load",
 		"evil_flags",
 		"EVIL_LOAD",

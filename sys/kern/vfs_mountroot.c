@@ -46,6 +46,7 @@
 #include <sys/fcntl.h>
 #include <sys/jail.h>
 #include <sys/kernel.h>
+#include <sys/linker.h>
 #include <sys/malloc.h>
 #include <sys/mdioctl.h>
 #include <sys/mount.h>
@@ -65,6 +66,7 @@
 #include <sys/vnode.h>
 
 #include <geom/geom.h>
+#include <crypto/intake.h>
 
 /*
  * The root filesystem is detailed in the kernel environment variable
@@ -96,6 +98,7 @@ static int vfs_mountroot_wait_if_neccessary(const char *fs, const char *dev);
  * active.)
  */
 struct vnode *rootvnode;
+int atrium_fde_root_required = 0;
 
 /*
  * Mount of the system's /dev.
@@ -522,6 +525,11 @@ parse_dir_ask(char **conf)
 	char *mnt;
 	int error, cn_mute_save;
 
+	if (atrium_fde_root_required != 0) {
+		printf("\nmountroot: refusing interactive root prompt under Tessera FDE.\n");
+		return (EPERM);
+	}
+
 	vfs_mountroot_wait();
 
 	/* Make sure the prompt is visible. */
@@ -580,6 +588,11 @@ parse_dir_md(char **conf)
 	struct md_ioctl *mdio;
 	char *path, *tok;
 	int error, fd, len;
+
+	if (atrium_fde_root_required != 0) {
+		printf("\nmountroot: refusing .md directive under Tessera FDE.\n");
+		return (EPERM);
+	}
 
 	td = curthread;
 	fd = -1;
@@ -756,6 +769,13 @@ parse_mount(char **conf)
 	parse_advance(&tok);
 	dev = tok;
 
+	if (atrium_fde_root_required != 0 && strcmp(fs, "tessera") != 0) {
+		printf("\nmountroot: refusing non-tessera rootfs '%s' under Tessera FDE.\n",
+		    fs);
+		free(fs, M_TEMP);
+		return (EPERM);
+	}
+
 	if (root_mount_mddev != -1) {
 		/* Handle substitution for the md unit number. */
 		tok = strstr(dev, "md#");
@@ -795,7 +815,8 @@ parse_mount(char **conf)
 		ma = parse_mountroot_options(ma, opts);
 
 		error = kernel_mount(ma, MNT_ROOTFS);
-		if (error == 0 || error == EILSEQ || timeout <= 0)
+		if (error == 0 || error == EILSEQ || timeout <= 0 ||
+		    (atrium_fde_root_required != 0 && error == EACCES))
 			break;
 
 		if (root_mount_timeout * hz == timeout ||
@@ -877,6 +898,8 @@ retry:
 	/*
 	 * We failed to mount (a new) root.
 	 */
+	if (atrium_fde_root_required != 0)
+		panic("mountroot: Tessera FDE root mount failed; halting fail-closed.");
 	switch (root_mount_onfail) {
 	case A_CONTINUE:
 		break;
@@ -1074,6 +1097,34 @@ vfs_mountroot(void)
 	TSENTER();
 
 	td = curthread;
+
+	/*
+	 * Check preload metadata directly as a defense-in-depth backstop in
+	 * case tessera_fs.ko failed to load or ingest KEYBUF_TYPE_TESSERA_FDE.
+	 */
+	{
+		struct keybuf *kb;
+
+		kb = (struct keybuf *)preload_search_info(preload_kmdp,
+		    MODINFO_METADATA | MODINFOMD_KEYBUF);
+		if (kb != NULL && kb->kb_nents <= 64) {
+			for (unsigned int i = 0; i < kb->kb_nents; i++) {
+				if (kb->kb_ents[i].ke_type ==
+				    KEYBUF_TYPE_TESSERA_FDE) {
+					const struct tessera_fde_keybuf *fk =
+					    (const struct tessera_fde_keybuf *)
+					    kb->kb_ents[i].ke_data;
+					if (memcmp(fk->magic,
+					    TESSERA_FDE_KBUF_MAGIC, 8) == 0 &&
+					    fk->version ==
+					    TESSERA_FDE_KBUF_VERSION &&
+					    (fk->flags &
+					    TESSERA_FDE_KBUF_ROOT_REQUIRED) != 0)
+						atrium_fde_root_required = 1;
+				}
+			}
+		}
+	}
 
 	sb = sbuf_new_auto();
 	vfs_mountroot_conf0(sb);

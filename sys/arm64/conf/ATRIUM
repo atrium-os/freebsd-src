@@ -43,3 +43,6 @@ nodevice	pvscsi
 nodevice	em
 nodevice	ix
 nooptions	IEEE80211_SUPPORT_MESH
+
+# Built-in OpenSSL assembly OCF driver for sealed Tessera root FDE from sector 0.
+device		ossl

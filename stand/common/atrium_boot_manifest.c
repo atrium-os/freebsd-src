@@ -272,6 +272,7 @@ atrium_boot_is_forbidden_tunable(const char *name)
 	}
 
 	if (starts_with_ci(name, "kern.securelevel.") ||
+	    starts_with_ci(name, "atrium.fde.") ||
 	    starts_with_ci(name, "ddb.") ||
 	    starts_with_ci(name, "debug.") ||
 	    starts_with_ci(name, "security."))

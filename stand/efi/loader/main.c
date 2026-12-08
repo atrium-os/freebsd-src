@@ -63,6 +63,7 @@
 #include <uuid.h>
 
 #include <bootstrap.h>
+#include "atrium_fde.h"
 #include <smbios.h>
 
 #include <dev/random/fortuna.h>
@@ -1673,6 +1674,10 @@ main(int argc, CHAR16 *argv[])
 	efi_atrium_secure_boot_init();
 	if (atrium_boot_init() != 0 && atrium_boot_failed()) {
 		printf("Atrium boot manifest verification failed; halting boot.\n");
+		return (EFI_SECURITY_VIOLATION);
+	}
+	if (atrium_fde_unlock() != 0) {
+		printf("Atrium FDE unlock failed; halting boot.\n");
 		return (EFI_SECURITY_VIOLATION);
 	}
 #endif
