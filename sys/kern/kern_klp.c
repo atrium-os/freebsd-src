@@ -43,6 +43,7 @@
 #include <sys/malloc.h>
 #include <sys/mutex.h>
 #include <sys/_pctrie.h>
+#include <sys/power.h>
 #include <sys/priv.h>
 #include <sys/proc.h>
 #include <sys/queue.h>
@@ -52,6 +53,7 @@
 #include <sys/stack.h>
 #include <sys/sx.h>
 #include <sys/sysctl.h>
+#include <sys/taskqueue.h>
 #include <sys/types.h>
 
 #include <vm/vm.h>
@@ -126,6 +128,7 @@
 #define	KLP_MAX_BUILD_ID_LEN	64U
 #define	KLP_TRAMP_SIZE		16U
 #define	KLP_DRAIN_TIMEOUT_MS	1000U
+#define	KLP_REAP_INTERVAL_SEC	5U
 
 /* AArch64 BTI landing pad encodings for indirect branch trampoline check. */
 #define	AARCH64_INSN_BTI_C	0xd503245fU
@@ -229,6 +232,15 @@ static struct klp_patch_list klp_pending_patches =
 static struct klp_patch_list klp_retired_patches =
     TAILQ_HEAD_INITIALIZER(klp_retired_patches);
 
+struct klp_retired_veneer {
+	TAILQ_ENTRY(klp_retired_veneer)	link;
+	struct linker_file		*target_lf;
+	uintptr_t			addr;
+};
+TAILQ_HEAD(klp_retired_veneer_list, klp_retired_veneer);
+static struct klp_retired_veneer_list klp_retired_veneers =
+    TAILQ_HEAD_INITIALIZER(klp_retired_veneers);
+
 static klp_verify_fn_t klp_verifier;
 static bool klp_busy;
 static struct linker_file *klp_attaching_lf;
@@ -242,10 +254,30 @@ static uint32_t klp_active_count;
 static uint32_t klp_transitions_ok;
 static uint32_t klp_transitions_timeout;
 static uint32_t klp_require_sig = 1;
+static uint32_t klp_retired_count;
+static uint32_t klp_retired_reaped;
+
+static struct timeout_task klp_reap_task;
+static bool klp_reap_armed;
+static bool klp_suspending;
+static uint32_t klp_suspend_count;
 
 static struct cdev *klp_cdev;
 static eventhandler_tag klp_kld_load_tag;
 static eventhandler_tag klp_kld_unload_try_tag;
+static eventhandler_tag klp_power_suspend_tag;
+static eventhandler_tag klp_power_resume_tag;
+
+static void
+klp_schedule_reap_locked(void)
+{
+	sx_assert(&klp_sx, SA_XLOCKED);
+	if (!klp_reap_armed) {
+		klp_reap_armed = true;
+		taskqueue_enqueue_timeout(taskqueue_thread, &klp_reap_task,
+		    KLP_REAP_INTERVAL_SEC * hz);
+	}
+}
 
 static const char *const klp_denylist_prefixes[] = {
 	"klp_",
@@ -2243,6 +2275,8 @@ klp_attach_loaded(struct klp_prep_ctx *ctx)
 		patch->state = KLP_STATE_RETIRED;
 		sx_xlock(&klp_sx);
 		TAILQ_INSERT_TAIL(&klp_retired_patches, patch, link);
+		klp_retired_count++;
+		klp_schedule_reap_locked();
 		sx_xunlock(&klp_sx);
 		ctx->patch = NULL;
 		return (EBUSY);
@@ -2339,6 +2373,8 @@ klp_attach_loaded(struct klp_prep_ctx *ctx)
 					ap->state = KLP_STATE_RETIRED;
 					TAILQ_INSERT_TAIL(&klp_retired_patches,
 					    ap, link);
+					klp_retired_count++;
+					klp_schedule_reap_locked();
 				}
 			}
 		}
@@ -2670,6 +2706,28 @@ klp_do_revert(const char *name, uint32_t timeout_ms)
 					p->funcs[i].veneer_revert = 0;
 				}
 			}
+		} else {
+			struct klp_retired_veneer_list new_rv =
+			    TAILQ_HEAD_INITIALIZER(new_rv);
+			struct klp_retired_veneer *rv;
+
+			for (i = 0; i < p->nfuncs; i++) {
+				if (p->funcs[i].veneer_revert == 0)
+					continue;
+				rv = malloc(sizeof(*rv), M_KLP,
+				    M_WAITOK | M_ZERO);
+				rv->target_lf = p->target_lf;
+				rv->addr = p->funcs[i].veneer_revert;
+				p->funcs[i].veneer_revert = 0;
+				TAILQ_INSERT_TAIL(&new_rv, rv, link);
+			}
+			if (!TAILQ_EMPTY(&new_rv)) {
+				sx_xlock(&klp_sx);
+				TAILQ_CONCAT(&klp_retired_veneers, &new_rv,
+				    link);
+				klp_schedule_reap_locked();
+				sx_xunlock(&klp_sx);
+			}
 		}
 
 		sx_xlock(&klp_sx);
@@ -2722,6 +2780,8 @@ klp_do_revert(const char *name, uint32_t timeout_ms)
 	if (!drained) {
 		p->state = KLP_STATE_RETIRED;
 		TAILQ_INSERT_TAIL(&klp_retired_patches, p, link);
+		klp_retired_count++;
+		klp_schedule_reap_locked();
 	}
 	sx_xunlock(&klp_sx);
 
@@ -2864,6 +2924,7 @@ static void
 klp_kld_unload_try_cb(void *arg __unused, linker_file_t lf, int *error)
 {
 	struct klp_patch *p;
+	struct klp_retired_veneer *rv;
 
 	if (*error != 0)
 		return;
@@ -2888,9 +2949,164 @@ klp_kld_unload_try_cb(void *arg __unused, linker_file_t lf, int *error)
 			return;
 		}
 	}
+	TAILQ_FOREACH(rv, &klp_retired_veneers, link) {
+		if (rv->target_lf == lf) {
+			*error = EBUSY;
+			sx_xunlock(&klp_sx);
+			return;
+		}
+	}
 	sx_xunlock(&klp_sx);
 
 	klp_md_unregister_pool(lf);
+}
+
+static void
+klp_reap_cb(void *arg __unused, int pending __unused)
+{
+	struct klp_patch_list free_patches =
+	    TAILQ_HEAD_INITIALIZER(free_patches);
+	struct klp_retired_veneer_list free_veneers =
+	    TAILQ_HEAD_INITIALIZER(free_veneers);
+	struct klp_patch *p, *p_tmp;
+	struct klp_retired_veneer *rv, *rv_tmp;
+
+	sx_xlock(&klp_sx);
+	klp_reap_armed = false;
+	if (klp_suspending) {
+		sx_xunlock(&klp_sx);
+		return;
+	}
+	if (TAILQ_EMPTY(&klp_retired_patches) &&
+	    TAILQ_EMPTY(&klp_retired_veneers)) {
+		sx_xunlock(&klp_sx);
+		return;
+	}
+	if (klp_busy) {
+		klp_schedule_reap_locked();
+		sx_xunlock(&klp_sx);
+		return;
+	}
+	klp_busy = true;
+
+	/*
+	 * Keep each candidate on klp_retired_patches while draining so
+	 * klp_kld_unload_try_cb continues to veto target kmod unload until
+	 * all stacks are proven clear.
+	 */
+	p = TAILQ_FIRST(&klp_retired_patches);
+	while (p != NULL) {
+		uintptr_t *bad_starts = NULL, *bad_ends = NULL;
+		uint32_t i, nbad = 0;
+		bool drained = true;
+
+		if (p->funcs != NULL && p->nfuncs > 0) {
+			bad_starts = malloc(sizeof(uintptr_t) *
+			    (p->nfuncs * 4U + 1U), M_KLP, M_WAITOK | M_ZERO);
+			bad_ends = malloc(sizeof(uintptr_t) *
+			    (p->nfuncs * 4U + 1U), M_KLP, M_WAITOK | M_ZERO);
+			for (i = 0; i < p->nfuncs; i++) {
+				if (p->funcs[i].new_addr != 0 &&
+				    p->funcs[i].new_size != 0) {
+					bad_starts[nbad] = p->funcs[i].new_addr;
+					bad_ends[nbad++] = p->funcs[i].new_addr +
+					    p->funcs[i].new_size;
+				}
+				if (p->funcs[i].veneer_cond != 0) {
+					bad_starts[nbad] =
+					    p->funcs[i].veneer_cond;
+					bad_ends[nbad++] =
+					    p->funcs[i].veneer_cond + 64U;
+				}
+				if (p->funcs[i].veneer_settled != 0) {
+					bad_starts[nbad] =
+					    p->funcs[i].veneer_settled;
+					bad_ends[nbad++] =
+					    p->funcs[i].veneer_settled + 64U;
+				}
+				if (p->funcs[i].veneer_revert != 0) {
+					bad_starts[nbad] =
+					    p->funcs[i].veneer_revert;
+					bad_ends[nbad++] =
+					    p->funcs[i].veneer_revert + 64U;
+				}
+			}
+			sx_xunlock(&klp_sx);
+			drained = (nbad == 0) ||
+			    klp_drain_ranges(bad_starts, bad_ends, nbad, 0);
+			free(bad_starts, M_KLP);
+			free(bad_ends, M_KLP);
+			sx_xlock(&klp_sx);
+		}
+
+		p_tmp = TAILQ_NEXT(p, link);
+		if (drained) {
+			TAILQ_REMOVE(&klp_retired_patches, p, link);
+			if (klp_retired_count > 0)
+				klp_retired_count--;
+			klp_retired_reaped++;
+			TAILQ_INSERT_TAIL(&free_patches, p, link);
+		}
+		p = p_tmp;
+	}
+
+	if (!TAILQ_EMPTY(&klp_retired_veneers)) {
+		size_t nrv = 0;
+
+		TAILQ_FOREACH(rv, &klp_retired_veneers, link)
+			nrv++;
+		if (nrv > 0) {
+			uintptr_t *bad_starts, *bad_ends;
+			size_t idx = 0;
+			bool drained;
+
+			bad_starts = malloc(sizeof(uintptr_t) * nrv, M_KLP,
+			    M_WAITOK | M_ZERO);
+			bad_ends = malloc(sizeof(uintptr_t) * nrv, M_KLP,
+			    M_WAITOK | M_ZERO);
+			TAILQ_FOREACH(rv, &klp_retired_veneers, link) {
+				bad_starts[idx] = rv->addr;
+				bad_ends[idx++] = rv->addr + 64U;
+			}
+			sx_xunlock(&klp_sx);
+			drained = klp_drain_ranges(bad_starts, bad_ends, idx,
+			    0);
+			free(bad_starts, M_KLP);
+			free(bad_ends, M_KLP);
+			sx_xlock(&klp_sx);
+
+			if (drained) {
+				size_t k = 0;
+				TAILQ_FOREACH_SAFE(rv, &klp_retired_veneers,
+				    link, rv_tmp) {
+					if (k++ >= nrv)
+						break;
+					TAILQ_REMOVE(&klp_retired_veneers, rv,
+					    link);
+					TAILQ_INSERT_TAIL(&free_veneers, rv,
+					    link);
+				}
+			}
+		}
+	}
+
+	klp_busy = false;
+	wakeup(&klp_busy);
+	if (!TAILQ_EMPTY(&klp_retired_patches) ||
+	    !TAILQ_EMPTY(&klp_retired_veneers))
+		klp_schedule_reap_locked();
+	sx_xunlock(&klp_sx);
+
+	TAILQ_FOREACH_SAFE(p, &free_patches, link, p_tmp) {
+		TAILQ_REMOVE(&free_patches, p, link);
+		klp_free_patch_veneers(p);
+		klp_free_patch_mem(p);
+	}
+	TAILQ_FOREACH_SAFE(rv, &free_veneers, link, rv_tmp) {
+		TAILQ_REMOVE(&free_veneers, rv, link);
+		klp_md_free_veneer(rv->target_lf, rv->addr);
+		free(rv, M_KLP);
+	}
 }
 
 static int
@@ -3141,17 +3357,110 @@ SYSCTL_PROC(_kern_klp, OID_AUTO, verifier_registered,
     sysctl_klp_verifier_registered, "IU",
     "Whether an in-kernel KLP signature verifier is registered");
 
+SYSCTL_PROC(_kern_klp, OID_AUTO, retired_count,
+    CTLTYPE_U32 | CTLFLAG_RD | CTLFLAG_MPSAFE, &klp_retired_count, 0,
+    sysctl_klp_u32, "IU", "Number of retired KLP patches awaiting drain");
+
+SYSCTL_PROC(_kern_klp, OID_AUTO, retired_reaped,
+    CTLTYPE_U32 | CTLFLAG_RD | CTLFLAG_MPSAFE, &klp_retired_reaped, 0,
+    sysctl_klp_u32, "IU", "Number of retired KLP patches freed by reaper");
+
+SYSCTL_PROC(_kern_klp, OID_AUTO, suspend_count,
+    CTLTYPE_U32 | CTLFLAG_RD | CTLFLAG_MPSAFE, &klp_suspend_count, 0,
+    sysctl_klp_u32, "IU", "Number of system sleep cycles serialized by KLP");
+
+static void
+klp_sync_active_text_locked(bool clean_poc)
+{
+	struct klp_patch *p;
+	uint32_t i;
+
+	sx_assert(&klp_sx, SA_LOCKED);
+	TAILQ_FOREACH(p, &klp_active_patches, link) {
+		if (clean_poc) {
+			klp_md_clean_text_poc(p->mapbase, p->mapsize);
+		} else {
+			klp_md_sync_text(p->mapbase, p->mapsize);
+		}
+		if (p->funcs == NULL)
+			continue;
+		for (i = 0; i < p->nfuncs; i++) {
+			struct klp_func_runtime *f = &p->funcs[i];
+			if (!f->patched)
+				continue;
+			if (clean_poc) {
+				klp_md_clean_text_poc(f->old_addr,
+				    3U * sizeof(uint32_t));
+				klp_md_clean_text_poc(f->veneer_settled, 64U);
+				klp_md_clean_text_poc(f->veneer_cond, 64U);
+				klp_md_clean_text_poc(f->veneer_revert, 64U);
+			} else {
+				klp_md_sync_text(f->old_addr,
+				    3U * sizeof(uint32_t));
+				klp_md_sync_text(f->veneer_settled, 64U);
+				klp_md_sync_text(f->veneer_cond, 64U);
+				klp_md_sync_text(f->veneer_revert, 64U);
+			}
+		}
+	}
+}
+
+static void
+klp_power_suspend_cb(void *arg __unused, enum power_stype stype __unused)
+{
+	sx_xlock(&klp_sx);
+	while (klp_busy)
+		sx_sleep(&klp_busy, &klp_sx, 0, "klpsus", 0);
+	klp_suspending = true;
+	klp_busy = true;
+	if (klp_reap_armed &&
+	    taskqueue_cancel_timeout(taskqueue_thread, &klp_reap_task, NULL) == 0)
+		klp_reap_armed = false;
+	klp_sync_active_text_locked(true);
+	klp_suspend_count++;
+	sx_xunlock(&klp_sx);
+}
+
+static void
+klp_power_resume_cb(void *arg __unused, enum power_stype stype __unused)
+{
+	sx_xlock(&klp_sx);
+	if (!klp_suspending) {
+		sx_xunlock(&klp_sx);
+		return;
+	}
+	klp_sync_active_text_locked(false);
+	sx_xunlock(&klp_sx);
+
+	klp_md_sync_cpus();
+
+	sx_xlock(&klp_sx);
+	klp_suspending = false;
+	klp_busy = false;
+	wakeup(&klp_busy);
+	if (!TAILQ_EMPTY(&klp_retired_patches) ||
+	    !TAILQ_EMPTY(&klp_retired_veneers))
+		klp_schedule_reap_locked();
+	sx_xunlock(&klp_sx);
+}
+
 static void
 klp_init(void *dummy __unused)
 {
 	int error;
 
 	ast_register(TDA_KLP, ASTR_ASTF_REQUIRED, 0, klp_ast);
+	TIMEOUT_TASK_INIT(taskqueue_thread, &klp_reap_task, 0, klp_reap_cb,
+	    NULL);
 
 	klp_kld_load_tag = EVENTHANDLER_REGISTER(kld_load, klp_kld_load_cb,
 	    NULL, EVENTHANDLER_PRI_ANY);
 	klp_kld_unload_try_tag = EVENTHANDLER_REGISTER(kld_unload_try,
 	    klp_kld_unload_try_cb, NULL, EVENTHANDLER_PRI_FIRST);
+	klp_power_suspend_tag = EVENTHANDLER_REGISTER(power_suspend_early,
+	    klp_power_suspend_cb, NULL, EVENTHANDLER_PRI_FIRST);
+	klp_power_resume_tag = EVENTHANDLER_REGISTER(power_resume,
+	    klp_power_resume_cb, NULL, EVENTHANDLER_PRI_LAST);
 
 	error = make_dev_p(MAKEDEV_CHECKNAME | MAKEDEV_WAITOK, &klp_cdev,
 	    &klp_cdevsw, NULL, UID_ROOT, GID_WHEEL, 0600, "klp");

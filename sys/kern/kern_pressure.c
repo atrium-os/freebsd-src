@@ -190,8 +190,10 @@ pressure_mem_enter(void)
 	struct pressure_jail *pj;
 
 	mtx_lock(&pressure_mtx);
-	if (pressure_nstalled++ == 0)
+	if (pressure_nstalled++ == 0) {
 		pressure_some_since = sbinuptime();
+		pressure_full_last = pressure_some_since;
+	}
 	pj = pressure_jail_slot(pressure_curjid());
 	if (pj != NULL && pj->nstalled++ == 0)
 		pj->some_since = sbinuptime();
@@ -299,6 +301,13 @@ pressure_sample_cpus(void)
 	}
 	pressure_full_last = now;
 	mtx_unlock(&pressure_mtx);
+}
+
+bool
+pressure_has_stallers(void)
+{
+
+	return (atomic_load_int(&pressure_nstalled) > 0);
 }
 
 /*

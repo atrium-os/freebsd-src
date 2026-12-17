@@ -59,6 +59,7 @@
 #include <sys/sched.h>
 #include <sys/signalvar.h>
 #include <sys/syscallsubr.h>
+#include <sys/sysctl.h>
 #include <sys/sysent.h>
 #include <sys/sysproto.h>
 #include <sys/ucontext.h>
@@ -78,6 +79,7 @@
 #include <machine/armreg.h>
 #include <machine/cpu.h>
 #include <machine/cpu_feat.h>
+#include <machine/cpufunc.h>
 #include <machine/debug_monitor.h>
 #include <machine/hypervisor.h>
 #include <machine/ifunc.h>
@@ -313,6 +315,17 @@ cpu_idle_wakeup(int cpu)
 	return (0);
 }
 
+static int arm64_psci_idle = 1;
+SYSCTL_INT(_machdep, OID_AUTO, psci_idle, CTLFLAG_RWTUN,
+    &arm64_psci_idle, 0,
+    "Use PSCI CPU_SUSPEND for idle retention when available");
+
+static bool arm64_psci_idle_broken = false;
+static uint64_t arm64_psci_idle_entries;
+SYSCTL_U64(_machdep, OID_AUTO, psci_idle_entries, CTLFLAG_RD,
+    &arm64_psci_idle_entries, 0,
+    "Successful PSCI CPU_SUSPEND idle entries");
+
 void
 cpu_idle(int busy)
 {
@@ -320,10 +333,23 @@ cpu_idle(int busy)
 	spinlock_enter();
 	if (!busy)
 		cpu_idleclock();
-	if (!sched_runnable())
-		__asm __volatile(
-		    "dsb sy \n"
-		    "wfi    \n");
+	if (!sched_runnable()) {
+		if (!busy && arm64_psci_idle && !arm64_psci_idle_broken &&
+		    psci_present) {
+			if (psci_cpu_suspend(0, 0, 0) == PSCI_RETVAL_SUCCESS)
+				atomic_add_64(&arm64_psci_idle_entries, 1);
+			else {
+				arm64_psci_idle_broken = true;
+				__asm __volatile(
+				    "dsb sy \n"
+				    "wfi    \n");
+			}
+		} else {
+			__asm __volatile(
+			    "dsb sy \n"
+			    "wfi    \n");
+		}
+	}
 	if (!busy)
 		cpu_activeclock();
 	spinlock_exit();
@@ -348,7 +374,9 @@ void
 cpu_flush_dcache(void *ptr, size_t len)
 {
 
-	/* ARM64TODO TBD */
+	if (ptr == NULL || len == 0)
+		return;
+	cpu_dcache_wb_range(ptr, len);
 }
 
 /* Get current clock frequency for the given CPU ID. */

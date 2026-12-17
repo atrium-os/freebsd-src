@@ -93,11 +93,17 @@
 
 #ifdef SMP
 static void laminar_dvfs_step(int load_lead, int load_bare);
+static void laminar_callouts_wake(void);
 /* Phase H state referenced by laminar_ctrl_cb before its full definition. */
-static int laminar_phaseh_enable;
+static int laminar_phaseh_enable = 1;
 static int laminar_phaseh_present;
 static int laminar_dvfs_n_levels;
 static int laminar_dvfs_cur_idx;
+static int laminar_dvfs_fstar_idx = -1;	/* observability; -1 = none */
+static int laminar_dvfs_budget_idx = -1;
+static int laminar_dvfs_task_inflight;	/* coalesce enqueues */
+#else
+static __inline void laminar_callouts_wake(void) {}
 #endif
 
 /*
@@ -887,6 +893,7 @@ struct laminar_tdq {
 	struct thread	*ltdq_curthread; /* (t) Running thread. */
 	u_char		ltdq_lowpri;	/* (ts) Lowest priority on rq. */
 	u_char		ltdq_owepreempt; /* (ts) Remote preempt pending. */
+	int		ltdq_cpu_idle;	/* (ls) cpu_idle() is active. */
 	short		ltdq_switchcnt;	/* (l) Switches this tick. */
 	short		ltdq_oldswitchcnt; /* (l) Switches last tick. */
 	char		ltdq_name[24];	/* (c) Per-instance lock name. */
@@ -2096,9 +2103,12 @@ static void
 tdq_notify(struct laminar_tdq *tdq, int oldpri)
 {
 	int cpu, newpri;
+	bool dst_idle;
 
 	LAMINAR_TDQ_LOCK_ASSERT(tdq, MA_OWNED);
-	if (tdq->ltdq_owepreempt) {
+	dst_idle = (tdq->ltdq_curthread != NULL &&
+	    TD_IS_IDLETHREAD(tdq->ltdq_curthread));
+	if (tdq->ltdq_owepreempt && !dst_idle) {
 		/* ★ was a SILENT return: it swallowed ~36k calls per run
 		 * while notify_skip read 0, hiding the latch completely. */
 		laminar_notify_skip_owe++;
@@ -2130,6 +2140,12 @@ tdq_notify(struct laminar_tdq *tdq, int oldpri)
 	if (cpu == PCPU_GET(cpuid)) {
 		laminar_notify_skip++;
 		return;			/* same CPU; no IPI needed */
+	}
+	if (dst_idle &&
+	    (atomic_load_int(&tdq->ltdq_cpu_idle) == 0 ||
+	    cpu_idle_wakeup(cpu))) {
+		laminar_notify_skip++;
+		return;
 	}
 	tdq->ltdq_owepreempt = 1;
 	ipi_cpu(cpu, IPI_PREEMPT);
@@ -2496,6 +2512,26 @@ laminar_cooldown_ticks(int gap)
  * the donor) skips debounce and drains the donor toward empty in
  * a single pass.  Mirrors DESIGN.md §1 plus §2's evac shape.
  */
+static int laminar_tickless_callouts = 1;
+static u_int laminar_balance_idle;
+static u_int laminar_ctrl_idle;
+static u_long laminar_balance_idle_stops;
+static u_long laminar_balance_idle_wakes;
+static u_long laminar_ctrl_idle_stops;
+static u_long laminar_ctrl_idle_wakes;
+
+static bool
+laminar_any_cpu_busy(void)
+{
+	int cpu;
+
+	CPU_FOREACH(cpu) {
+		if (atomic_load_int(&LAMINAR_TDQ_CPU(cpu)->ltdq_load) > 0)
+			return (true);
+	}
+	return (false);
+}
+
 static void
 laminar_balance_cb(void *arg __unused)
 {
@@ -2553,6 +2589,31 @@ laminar_balance_cb(void *arg __unused)
 		 */
 		if (!evac && migrations >= gap_mult)
 			break;
+	}
+
+	if (laminar_tickless_callouts) {
+		struct laminar_tdq *tdq;
+		int cpu;
+		bool all_idle = true;
+
+		CPU_FOREACH(cpu) {
+			tdq = LAMINAR_TDQ_CPU(cpu);
+			if (atomic_load_int(&tdq->ltdq_load) != 0 ||
+			    atomic_load_int(&tdq->ltdq_signal_ewma) != 0 ||
+			    tdq->ltdq_streak != 0) {
+				all_idle = false;
+				break;
+			}
+		}
+		if (all_idle) {
+			atomic_store_int(&laminar_balance_idle, 1);
+			atomic_thread_fence_seq_cst();
+			if (!laminar_any_cpu_busy()) {
+				laminar_balance_idle_stops++;
+				return;
+			}
+			atomic_cmpset_int(&laminar_balance_idle, 1, 0);
+		}
 	}
 
 	callout_reset(&laminar_balance_callout,
@@ -2633,9 +2694,80 @@ static int laminar_ctrl_load_lead_kd = LAMINAR_LEAD_KD_DEFAULT;
 static int laminar_ctrl_load_ewma;
 static int laminar_ctrl_park_streak;
 static int laminar_ctrl_unpark_streak;
+static void laminar_ctrl_cb(void *arg);
 
-SYSCTL_INT(_kern_sched, OID_AUTO, ctrl_enable, CTLFLAG_RW,
-    &laminar_ctrl_enable, 0,
+static void
+laminar_callouts_wake(void)
+{
+
+	if (atomic_load_int(&laminar_balance_idle) != 0 &&
+	    atomic_cmpset_int(&laminar_balance_idle, 1, 0)) {
+		laminar_balance_idle_wakes++;
+		callout_reset(&laminar_balance_callout,
+		    imax(1, hz * laminar_balance_interval / 1000),
+		    laminar_balance_cb, NULL);
+	}
+	if (atomic_load_int(&laminar_ctrl_idle) != 0 &&
+	    atomic_load_int(&laminar_ctrl_enable) != 0 &&
+	    atomic_cmpset_int(&laminar_ctrl_idle, 1, 0)) {
+		laminar_ctrl_idle_wakes++;
+		callout_reset(&laminar_ctrl_callout,
+		    imax(1, hz * laminar_ctrl_interval / 1000),
+		    laminar_ctrl_cb, NULL);
+	}
+}
+
+static int
+laminar_ctrl_enable_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	int val, error;
+
+	val = laminar_ctrl_enable;
+	error = sysctl_handle_int(oidp, &val, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	atomic_store_int(&laminar_ctrl_enable, val);
+	if (val != 0)
+		laminar_callouts_wake();
+	return (0);
+}
+
+static int
+laminar_tickless_callouts_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	int val, error;
+
+	val = laminar_tickless_callouts;
+	error = sysctl_handle_int(oidp, &val, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	laminar_tickless_callouts = val;
+	if (val == 0)
+		laminar_callouts_wake();
+	return (0);
+}
+
+TUNABLE_INT("kern.sched.tickless_callouts", &laminar_tickless_callouts);
+SYSCTL_PROC(_kern_sched, OID_AUTO, tickless_callouts,
+    CTLTYPE_INT | CTLFLAG_RWTUN | CTLFLAG_MPSAFE, NULL, 0,
+    laminar_tickless_callouts_sysctl, "I",
+    "Stop periodic Laminar balance/ctrl callouts when all CPUs are idle");
+SYSCTL_ULONG(_kern_sched, OID_AUTO, balance_idle_stops, CTLFLAG_RD,
+    &laminar_balance_idle_stops, 0,
+    "Laminar: balance callout pauses while all CPUs settled idle");
+SYSCTL_ULONG(_kern_sched, OID_AUTO, balance_idle_wakes, CTLFLAG_RD,
+    &laminar_balance_idle_wakes, 0,
+    "Laminar: balance callout re-arms on CPU/demand wakeup");
+SYSCTL_ULONG(_kern_sched, OID_AUTO, ctrl_idle_stops, CTLFLAG_RD,
+    &laminar_ctrl_idle_stops, 0,
+    "Laminar: ctrl callout pauses while all CPUs/posture/federation settled idle");
+SYSCTL_ULONG(_kern_sched, OID_AUTO, ctrl_idle_wakes, CTLFLAG_RD,
+    &laminar_ctrl_idle_wakes, 0,
+    "Laminar: ctrl callout re-arms on CPU/posture/federation wakeup");
+
+SYSCTL_PROC(_kern_sched, OID_AUTO, ctrl_enable,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, NULL, 0,
+    laminar_ctrl_enable_sysctl, "I",
     "Laminar: closed-loop balanced controller enable (1=on, 0=off)");
 SYSCTL_INT(_kern_sched, OID_AUTO, ctrl_interval, CTLFLAG_RW,
     &laminar_ctrl_interval, 0,
@@ -2761,8 +2893,25 @@ MTX_SYSINIT(energy_lock, &energy_lock, "energy_budget", MTX_DEF);
 static uint64_t energy_cap_mw = 0;	/* 0 = federation off */
 static int energy_posture_last = -1;	/* last posture broadcast (-1 = none) */
 
-SYSCTL_U64(_kern_sched, OID_AUTO, energy_cap_mw, CTLFLAG_RWTUN,
-    &energy_cap_mw, 0,
+static int
+energy_cap_mw_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	uint64_t val;
+	int error;
+
+	val = energy_cap_mw;
+	error = sysctl_handle_64(oidp, &val, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	energy_cap_mw = val;
+	laminar_callouts_wake();
+	return (0);
+}
+
+TUNABLE_UINT64("kern.sched.energy_cap_mw", &energy_cap_mw);
+SYSCTL_PROC(_kern_sched, OID_AUTO, energy_cap_mw,
+    CTLTYPE_U64 | CTLFLAG_RWTUN | CTLFLAG_MPSAFE, NULL, 0,
+    energy_cap_mw_sysctl, "QU",
     "Energy federation: shared power cap (mW) split max-min fair "
     "across members; 0 disables (members uncapped)");
 
@@ -2785,6 +2934,7 @@ energy_member_register(const char *name, energy_demand_fn *demand,
 			energy_members[i].em_budget_last = 0;
 			energy_members[i].em_used = true;
 			mtx_unlock(&energy_lock);
+			laminar_callouts_wake();
 			return (i);
 		}
 	}
@@ -3065,9 +3215,15 @@ laminar_ctrl_cb(void *arg __unused)
 		 */
 		bool freq_at_floor = true;
 		if (laminar_phaseh_enable && laminar_phaseh_present &&
-		    laminar_dvfs_n_levels > 0)
-			freq_at_floor = (laminar_dvfs_cur_idx >=
-			    laminar_dvfs_n_levels - 1);
+		    laminar_dvfs_n_levels > 0) {
+			int dvfs_floor_idx = laminar_dvfs_n_levels - 1;
+			if (laminar_dvfs_fstar_idx >= 0 &&
+			    laminar_dvfs_fstar_idx < dvfs_floor_idx &&
+			    (laminar_dvfs_budget_idx < 0 ||
+			    laminar_dvfs_fstar_idx >= laminar_dvfs_budget_idx))
+				dvfs_floor_idx = laminar_dvfs_fstar_idx;
+			freq_at_floor = (laminar_dvfs_cur_idx >= dvfs_floor_idx);
+		}
 		if (laminar_ctrl_park_streak >= laminar_ctrl_park_pat &&
 		    min_cpu >= 0 && n_parked < n_total - 1 &&
 		    freq_at_floor) {
@@ -3124,6 +3280,58 @@ laminar_ctrl_cb(void *arg __unused)
 	laminar_ctrl_cb_federation();
 
 reschedule:
+	if (laminar_tickless_callouts) {
+		if (!atomic_load_int(&laminar_ctrl_enable)) {
+			atomic_store_int(&laminar_ctrl_idle, 1);
+			atomic_thread_fence_seq_cst();
+			if (!atomic_load_int(&laminar_ctrl_enable)) {
+				laminar_ctrl_idle_stops++;
+				return;
+			}
+			atomic_cmpset_int(&laminar_ctrl_idle, 1, 0);
+		} else if (total_load == 0 && laminar_ctrl_load_ewma == 0 &&
+		    laminar_ctrl_load_lead.prev_input == 0 &&
+		    (n_total <= 1 || n_parked >= n_total - 1)) {
+			bool bands_zero = true;
+			bool dvfs_settled = true;
+			bool fed_settled;
+
+			CPU_FOREACH(cpu) {
+				tdq = LAMINAR_TDQ_CPU(cpu);
+				if (atomic_load_int(&tdq->ltdq_resistance_power) == 0 &&
+				    atomic_load_int(&tdq->ltdq_ctrl_preempt_band) != 0) {
+					bands_zero = false;
+					break;
+				}
+			}
+			if (laminar_phaseh_enable && laminar_phaseh_present) {
+				int dvfs_floor_idx = laminar_dvfs_n_levels - 1;
+				if (laminar_dvfs_fstar_idx >= 0 &&
+				    laminar_dvfs_fstar_idx < dvfs_floor_idx &&
+				    (laminar_dvfs_budget_idx < 0 ||
+				    laminar_dvfs_fstar_idx >= laminar_dvfs_budget_idx))
+					dvfs_floor_idx = laminar_dvfs_fstar_idx;
+				dvfs_settled = (laminar_dvfs_n_levels > 0 &&
+				    laminar_dvfs_cur_idx >= dvfs_floor_idx &&
+				    atomic_load_int(&laminar_dvfs_task_inflight) == 0);
+			}
+			fed_settled = (energy_cap_mw == 0 &&
+			    energy_posture_last == atomic_load_int(&laminar_effective_power_policy));
+			if (bands_zero && dvfs_settled && fed_settled &&
+			    !pressure_has_stallers()) {
+				atomic_store_int(&laminar_ctrl_idle, 1);
+				atomic_thread_fence_seq_cst();
+				if (!laminar_any_cpu_busy() &&
+				    energy_cap_mw == 0 &&
+				    energy_posture_last == atomic_load_int(&laminar_effective_power_policy) &&
+				    !pressure_has_stallers()) {
+					laminar_ctrl_idle_stops++;
+					return;
+				}
+				atomic_cmpset_int(&laminar_ctrl_idle, 1, 0);
+			}
+		}
+	}
 	callout_reset(&laminar_ctrl_callout,
 	    imax(1, hz * laminar_ctrl_interval / 1000),
 	    laminar_ctrl_cb, NULL);
@@ -3192,13 +3400,7 @@ static int laminar_dvfs_changes_total;	/* observability */
  * conservative).  Levels without power data leave f* unconstrained.
  */
 static int laminar_dvfs_idle_mw = 0;
-static int laminar_dvfs_fstar_idx = -1;	/* observability; -1 = none */
-/*
- * P6 federation: the CPU member's budget arrives as a DVFS level
- * CEILING (slowest-compatible index; -1 = uncapped).  Demand = load%% x
- * the current level's power.
- */
-static int laminar_dvfs_budget_idx = -1;
+/* laminar_dvfs_fstar_idx and laminar_dvfs_budget_idx forward-declared above. */
 
 static uint64_t
 laminar_cpu_demand_mw(void *arg __unused, int posture __unused)
@@ -3299,10 +3501,25 @@ laminar_cpu_actuate(void *arg __unused, uint64_t mw, int posture)
 
 static struct taskqueue *laminar_dvfs_tq;
 static struct task laminar_dvfs_task;
-static int laminar_dvfs_task_inflight;	/* coalesce enqueues */
 
-SYSCTL_INT(_kern_sched, OID_AUTO, phaseh_enable, CTLFLAG_RW,
-    &laminar_phaseh_enable, 0,
+static int
+laminar_phaseh_enable_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	int val, error;
+
+	val = laminar_phaseh_enable;
+	error = sysctl_handle_int(oidp, &val, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	laminar_phaseh_enable = val;
+	laminar_callouts_wake();
+	return (0);
+}
+
+TUNABLE_INT("kern.sched.phaseh_enable", &laminar_phaseh_enable);
+SYSCTL_PROC(_kern_sched, OID_AUTO, phaseh_enable,
+    CTLTYPE_INT | CTLFLAG_RWTUN | CTLFLAG_MPSAFE, NULL, 0,
+    laminar_phaseh_enable_sysctl, "I",
     "Laminar phase H (DVFS) master enable; controller writes P-state via "
     "cpufreq(4) when 1 and a backend is present");
 
@@ -3453,7 +3670,17 @@ laminar_dvfs_apply(void *ctx __unused, int pending __unused)
 	int target_idx, count, error;
 	struct cf_level cur_level;
 
+	int cpu;
+
 	cf = laminar_cf_dev[0];	/* uniform system-wide; one cf_dev suffices */
+	if (cf == NULL) {
+		CPU_FOREACH(cpu) {
+			if (laminar_cf_dev[cpu] != NULL) {
+				cf = laminar_cf_dev[cpu];
+				break;
+			}
+		}
+	}
 	if (cf == NULL) {
 		atomic_store_int(&laminar_dvfs_task_inflight, 0);
 		return;
@@ -3730,8 +3957,10 @@ laminar_phaseh_init(void *arg __unused)
 		taskqueue_start_threads(&laminar_dvfs_tq, 1, PWAIT,
 		    "laminar_dvfs");
 		printf("laminar: phase H (DVFS) -- cpufreq backend found on "
-		    "%d CPU(s); set kern.sched.phaseh_enable=1 to actuate.\n",
-		    found);
+		    "%d CPU(s); %s (kern.sched.phaseh_enable=%d).\n",
+		    found,
+		    laminar_phaseh_enable ? "active" : "inactive",
+		    laminar_phaseh_enable);
 	} else {
 		printf("laminar: phase H (DVFS) -- no cpufreq backend; "
 		    "park-only power control.\n");
@@ -4297,7 +4526,7 @@ sched_laminar_switch(struct thread *td, int flags)
 	if (tdq->ltdq_owepreempt != 0)
 		laminar_owe_clears++;	/* ★ did the clear actually fire? */
 	atomic_store_char(&tdq->ltdq_owepreempt, 0);
-	if (!TD_IS_IDLETHREAD(td))
+	if (!TD_IS_IDLETHREAD(td) && tdq->ltdq_switchcnt < SHRT_MAX)
 		tdq->ltdq_switchcnt++;
 
 	mtx = thread_lock_block(td);
@@ -4347,6 +4576,8 @@ sched_laminar_switch(struct thread *td, int flags)
 	LAMINAR_TDQ_LOCK_ASSERT(tdq, MA_OWNED | MA_NOTRECURSED);
 	MPASS(td == tdq->ltdq_curthread);
 	newtd = choosethread();
+	if (TD_IS_IDLETHREAD(newtd))
+		atomic_store_char(&tdq->ltdq_owepreempt, 0);
 	LAMINAR_TDQ_UNLOCK(tdq);
 
 	if (td != newtd) {
@@ -5825,6 +6056,7 @@ lam_ctl_recompute_locked(sbintime_t now)
 		else
 			callout_stop(&lam_ctl_callout);
 	}
+	laminar_callouts_wake();
 }
 
 static void
@@ -6683,7 +6915,11 @@ sched_laminar_clock(struct thread *td, int cnt)
 	 */
 	ts->ts_vruntime += (uint64_t)cnt * laminar_compute_eff_weight(
 	    ts->ts_weight, laminar_prison_of(td));
-	tdq->ltdq_switchcnt = tdq->ltdq_switchcnt + 1;
+	if (cnt > 1)
+		tdq->ltdq_oldswitchcnt = (short)tdq->ltdq_load;
+	else
+		tdq->ltdq_oldswitchcnt = tdq->ltdq_switchcnt;
+	tdq->ltdq_switchcnt = (short)tdq->ltdq_load;
 	/*
 	 * Phase F: refresh inferred NUMA home to the current CPU's
 	 * domain.  Recent-CPU bias -- the thread has just consumed
@@ -6726,6 +6962,25 @@ sched_laminar_clock(struct thread *td, int cnt)
 	}
 }
 
+static int laminar_tickless_idle = 1;
+static int laminar_idlespinthresh = 16;
+static u_long laminar_idle_tickless_entries;
+static u_long laminar_idle_busy_entries;
+
+TUNABLE_INT("kern.sched.tickless_idle", &laminar_tickless_idle);
+SYSCTL_INT(_kern_sched, OID_AUTO, tickless_idle, CTLFLAG_RWTUN,
+    &laminar_tickless_idle, 0,
+    "Laminar: allow tickless cpu_idle(0) and deep C-states when idle (1=on, 0=busy)");
+SYSCTL_INT(_kern_sched, OID_AUTO, idlespinthresh, CTLFLAG_RW,
+    &laminar_idlespinthresh, 0,
+    "Laminar: switch-rate threshold (4*switches) above which idle stays tick-active");
+SYSCTL_ULONG(_kern_sched, OID_AUTO, idle_tickless_entries, CTLFLAG_RD,
+    &laminar_idle_tickless_entries, 0,
+    "Laminar: entries into tickless cpu_idle(0)");
+SYSCTL_ULONG(_kern_sched, OID_AUTO, idle_busy_entries, CTLFLAG_RD,
+    &laminar_idle_busy_entries, 0,
+    "Laminar: entries into tick-active cpu_idle(1)");
+
 static void
 sched_laminar_idletd(void *dummy)
 {
@@ -6737,21 +6992,36 @@ sched_laminar_idletd(void *dummy)
 	THREAD_NO_SLEEPING();
 	for (;;) {
 		while (atomic_load_int(&tdq->ltdq_load) == 0) {
+			int switchcnt, busy;
+
 			/*
-			 * busy=1 keeps the hardclock at active rate.
-			 * cpu_idle(0) would call cpu_idleclock() which drops
-			 * the hardclock to "next callout deadline" granularity,
-			 * causing waker-callout chains to stall up to ~1s --
-			 * the R4 multi-second wake-tail root cause.  ULE
-			 * avoids this with a switchcnt-based busy hint
-			 * (tried, regressed Laminar throughput further on
-			 * this VM); simple always-busy is the best tradeoff
-			 * here.  WFI is still issued inside cpu_idle when
-			 * sched_runnable() is false, so true-idle still
-			 * yields the vCPU to the HVF host.
+			 * Mirror ULE's cpu_idle(0) handshake: publish
+			 * ltdq_cpu_idle with a seq_cst barrier before
+			 * re-checking ltdq_load so tdq_notify() on a remote
+			 * CPU never drops an IPI across the entry into WFI /
+			 * ACPI C-states. Stay on cpu_idle(1) only while
+			 * switch rate exceeds idlespinthresh; once quiet,
+			 * drop to tickless cpu_idle(0).
 			 */
-			cpu_idle(1);
+			atomic_store_int(&tdq->ltdq_cpu_idle, 1);
+			atomic_thread_fence_seq_cst();
+			if (atomic_load_int(&tdq->ltdq_load) != 0) {
+				atomic_store_int(&tdq->ltdq_cpu_idle, 0);
+				break;
+			}
+			switchcnt = (int)atomic_load_short(&tdq->ltdq_switchcnt) +
+			    (int)atomic_load_short(&tdq->ltdq_oldswitchcnt);
+			busy = !laminar_tickless_idle ||
+			    (laminar_idlespinthresh > 0 &&
+			    switchcnt * 4 > laminar_idlespinthresh);
+			if (busy)
+				laminar_idle_busy_entries++;
+			else
+				laminar_idle_tickless_entries++;
+			cpu_idle(busy);
+			atomic_store_int(&tdq->ltdq_cpu_idle, 0);
 		}
+		laminar_callouts_wake();
 		thread_lock(td);
 		mi_switch(SW_VOL | SWT_IDLE);
 	}
@@ -6762,6 +7032,8 @@ sched_laminar_preempt(struct thread *td)
 {
 	int flags;
 
+	if (TD_IS_IDLETHREAD(td) && td->td_critnest <= 1)
+		laminar_callouts_wake();
 	thread_lock(td);
 	if (td->td_critnest > 1) {
 		td->td_owepreempt = 1;

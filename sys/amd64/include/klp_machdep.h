@@ -51,6 +51,8 @@ int	klp_md_patch_callsite(uintptr_t old_addr, uintptr_t veneer_addr);
 int	klp_md_restore_callsite(uintptr_t old_addr);
 void	klp_md_free_veneer(struct linker_file *target_lf, uintptr_t veneer_addr);
 void	klp_md_sync_cpus(void);
+void	klp_md_clean_text_poc(uintptr_t addr, size_t len);
+void	klp_md_sync_text(uintptr_t addr, size_t len);
 int	klp_md_check_thread_stack(struct thread *td, const uintptr_t *starts,
 	    const uintptr_t *ends, size_t count);
 

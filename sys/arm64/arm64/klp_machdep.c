@@ -222,6 +222,23 @@ klp_md_sync_cpus(void)
 	smp_rendezvous(NULL, klp_md_isb_ipi, NULL, NULL);
 }
 
+void
+klp_md_clean_text_poc(uintptr_t addr, size_t len)
+{
+	if (addr == 0 || len == 0)
+		return;
+	cpu_dcache_wb_range((void *)addr, len);
+	dsb(sy);
+}
+
+void
+klp_md_sync_text(uintptr_t addr, size_t len)
+{
+	if (addr == 0 || len == 0)
+		return;
+	cpu_icache_sync_range((void *)addr, len);
+}
+
 int
 klp_md_validate_site(uintptr_t func_addr)
 {

@@ -113,6 +113,7 @@ void	pressure_mem_exit(void);
  * loop — no hot-path hook. Derives PSI `full`.
  */
 void	pressure_sample_cpus(void);
+bool	pressure_has_stallers(void);
 
 #endif /* _KERNEL */
 

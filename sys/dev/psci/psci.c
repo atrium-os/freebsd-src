@@ -50,9 +50,17 @@
 #include <sys/eventhandler.h>
 #include <sys/kernel.h>
 #include <sys/module.h>
+#include <sys/mount.h>
+#include <sys/power.h>
+#include <sys/proc.h>
 #include <sys/reboot.h>
+#include <sys/sched.h>
+#include <sys/smp.h>
+#include <sys/sysctl.h>
 
+#include <machine/atomic.h>
 #include <machine/bus.h>
+#include <machine/cpu.h>
 #include <machine/machdep.h>
 
 #ifdef DEV_ACPI
@@ -489,6 +497,49 @@ psci_cpu_off(void)
 	return (psci_call(fnid, 0, 0, 0));
 }
 
+int
+psci_cpu_suspend(uint32_t power_state, unsigned long entry,
+    unsigned long context_id)
+{
+	uint32_t fnid;
+
+	if (psci_softc == NULL)
+		return (PSCI_MISSING);
+
+	fnid = psci_softc->psci_fnids[PSCI_FN_CPU_SUSPEND];
+	if (fnid == 0)
+		return (PSCI_RETVAL_NOT_SUPPORTED);
+
+	return (psci_call(fnid, power_state, entry, context_id));
+}
+
+bool
+psci_system_suspend_supported(void)
+{
+	uint32_t fnid;
+
+	if (psci_softc == NULL || PSCI_VER_MAJOR(psci_softc->psci_version) < 1)
+		return (false);
+
+	fnid = psci_softc->psci_fnids[PSCI_FN_SYSTEM_SUSPEND];
+	if (fnid == 0)
+		return (false);
+
+	return (psci_features(fnid) != PSCI_RETVAL_NOT_SUPPORTED);
+}
+
+int
+psci_system_suspend(unsigned long entry, unsigned long context_id)
+{
+	uint32_t fnid;
+
+	if (!psci_system_suspend_supported())
+		return (PSCI_RETVAL_NOT_SUPPORTED);
+
+	fnid = psci_softc->psci_fnids[PSCI_FN_SYSTEM_SUSPEND];
+	return (psci_call(fnid, entry, context_id, 0));
+}
+
 static void
 psci_shutdown(void *xsc, int howto)
 {
@@ -592,6 +643,7 @@ psci_v0_2_init(device_t dev, int default_version)
 	sc->psci_fnids[PSCI_FN_MIGRATE_INFO_UP_CPU] = PSCI_FNID_MIGRATE_INFO_UP_CPU;
 	sc->psci_fnids[PSCI_FN_SYSTEM_OFF]	    = PSCI_FNID_SYSTEM_OFF;
 	sc->psci_fnids[PSCI_FN_SYSTEM_RESET]	    = PSCI_FNID_SYSTEM_RESET;
+	sc->psci_fnids[PSCI_FN_SYSTEM_SUSPEND]	    = 0;
 
 	version = _psci_get_version(sc);
 
@@ -613,6 +665,9 @@ psci_v0_2_init(device_t dev, int default_version)
 	sc->psci_version = version;
 	if ((PSCI_VER_MAJOR(version) == 0 && PSCI_VER_MINOR(version) == 2) ||
 	    PSCI_VER_MAJOR(version) == 1) {
+		if (PSCI_VER_MAJOR(version) >= 1)
+			sc->psci_fnids[PSCI_FN_SYSTEM_SUSPEND] =
+			    PSCI_FNID_SYSTEM_SUSPEND;
 		if (bootverbose)
 			device_printf(dev, "PSCI version 0.2 compatible\n");
 
@@ -639,3 +694,102 @@ psci_conduit_is_smc(void)
 {
 	return (psci_callfn == arm_smccc_smc);
 }
+
+SYSCTL_NODE(_debug, OID_AUTO, psci, CTLFLAG_RW | CTLFLAG_MPSAFE, 0,
+    "PSCI debug controls");
+static int psci_suspend_bounce = 0;
+SYSCTL_INT(_debug_psci, OID_AUTO, suspend_bounce, CTLFLAG_RW,
+    &psci_suspend_bounce, 0,
+    "Skip hardware idle entry during PSCI suspend_to_idle");
+
+SYSCTL_NODE(_kern, OID_AUTO, psci, CTLFLAG_RD | CTLFLAG_MPSAFE, 0,
+    "PSCI runtime statistics");
+static uint64_t psci_suspend_count = 0;
+SYSCTL_U64(_kern_psci, OID_AUTO, suspend_count, CTLFLAG_RD,
+    &psci_suspend_count, 0,
+    "Completed PSCI suspend_to_idle transitions");
+
+static volatile u_int psci_suspending = 0;
+
+static int
+psci_pm_func(u_long cmd, void *arg __unused, enum power_stype stype)
+{
+	register_t intr;
+	int error;
+
+	if (cmd != POWER_CMD_SUSPEND || stype != POWER_STYPE_SUSPEND_TO_IDLE)
+		return (EOPNOTSUPP);
+
+	if (!atomic_cmpset_acq_int(&psci_suspending, 0, 1))
+		return (EBUSY);
+
+	EVENTHANDLER_INVOKE(power_suspend_early, stype);
+	stop_all_proc();
+	suspend_all_fs();
+	EVENTHANDLER_INVOKE(power_suspend, stype);
+
+#ifdef EARLY_AP_STARTUP
+	MPASS(mp_ncpus == 1 || smp_started);
+	thread_lock(curthread);
+	sched_bind(curthread, 0);
+	thread_unlock(curthread);
+#else
+	if (smp_started) {
+		thread_lock(curthread);
+		sched_bind(curthread, 0);
+		thread_unlock(curthread);
+	}
+#endif
+
+	bus_topo_lock();
+	error = DEVICE_SUSPEND(root_bus);
+	if (error == 0) {
+		if (psci_suspend_bounce == 0) {
+			suspendclock();
+			intr = intr_disable();
+			dsb(sy);
+			cpu_idle(0);
+			intr_restore(intr);
+			resumeclock();
+		}
+		DEVICE_RESUME(root_bus);
+	}
+	bus_topo_unlock();
+
+#ifdef EARLY_AP_STARTUP
+	thread_lock(curthread);
+	sched_unbind(curthread);
+	thread_unlock(curthread);
+#else
+	if (smp_started) {
+		thread_lock(curthread);
+		sched_unbind(curthread);
+		thread_unlock(curthread);
+	}
+#endif
+
+	resume_all_fs();
+	resume_all_proc();
+	EVENTHANDLER_INVOKE(power_resume, stype);
+
+	if (error == 0)
+		atomic_add_64(&psci_suspend_count, 1);
+
+	atomic_store_rel_int(&psci_suspending, 0);
+	return (error);
+}
+
+static void
+psci_pm_register_sysinit(void *dummy __unused)
+{
+	bool supported[POWER_STYPE_COUNT] = { false };
+
+	if (psci_softc == NULL || power_pm_get_type() != POWER_PM_TYPE_NONE)
+		return;
+
+	supported[POWER_STYPE_SUSPEND_TO_IDLE] = true;
+	(void)power_pm_register(POWER_PM_TYPE_PSCI, psci_pm_func, psci_softc,
+	    supported);
+}
+SYSINIT(psci_pm_reg, SI_SUB_KICK_SCHEDULER, SI_ORDER_ANY,
+    psci_pm_register_sysinit, NULL);

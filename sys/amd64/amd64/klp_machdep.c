@@ -328,6 +328,16 @@ klp_md_sync_cpus(void)
 	smp_rendezvous(NULL, klp_rv_cpuid_teardown, NULL, NULL);
 }
 
+void
+klp_md_clean_text_poc(uintptr_t addr __unused, size_t len __unused)
+{
+}
+
+void
+klp_md_sync_text(uintptr_t addr __unused, size_t len __unused)
+{
+}
+
 int
 klp_md_validate_site(uintptr_t func_addr)
 {

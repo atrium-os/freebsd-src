@@ -61,6 +61,7 @@ enum power_transition {
 
 /* Power management system type */
 #define POWER_PM_TYPE_ACPI		0x01
+#define POWER_PM_TYPE_PSCI		0x02
 #define POWER_PM_TYPE_NONE		0xff
 
 /* Commands for Power management function */

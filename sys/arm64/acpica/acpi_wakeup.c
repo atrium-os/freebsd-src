@@ -31,14 +31,21 @@
 #include <sys/kernel.h>
 
 #include <dev/acpica/acpivar.h>
+#include <dev/psci/psci.h>
 
 /*
- * ARM64TODO: Implement this.
+ * Firmware S3 is unimplemented on arm64 (suspend-to-idle routes via do_idle());
+ * report PSCI SYSTEM_SUSPEND availability cleanly under bootverbose.
  */
 int
 acpi_sleep_machdep(struct acpi_softc *sc, int state)
 {
 
+	if (bootverbose && sc != NULL)
+		device_printf(sc->acpi_dev,
+		    "firmware S%d unsupported on arm64 (psci_system_suspend=%d); "
+		    "use suspend_to_idle\n",
+		    state, psci_system_suspend_supported() ? 1 : 0);
 	return (-1);
 }
 

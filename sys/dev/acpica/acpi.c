@@ -659,7 +659,7 @@ acpi_attach(device_t dev)
      */
     sc->acpi_supported_sstates[ACPI_STATE_S0] = true;
     sc->acpi_supported_stypes[POWER_STYPE_AWAKE] = true;
-#if defined(__amd64__)
+#if defined(__amd64__) || defined(__aarch64__)
     sc->acpi_supported_stypes[POWER_STYPE_SUSPEND_TO_IDLE] = true;
 #endif
     for (state = ACPI_STATE_S1; state <= ACPI_STATE_S5; state++) {
@@ -3651,7 +3651,7 @@ do_sleep(struct acpi_softc *sc, enum acpi_sleep_state *slp_state,
     *slp_state |= ACPI_SS_SLEPT;
 }
 
-#if defined(__amd64__)
+#if defined(__amd64__) || defined(__aarch64__)
 static void
 do_idle(struct acpi_softc *sc, enum acpi_sleep_state *slp_state,
     register_t rflags)
@@ -3663,6 +3663,7 @@ do_idle(struct acpi_softc *sc, enum acpi_sleep_state *slp_state,
 	goto bounce;
     }
 
+#if defined(__amd64__)
     intr_suspend();
 
     /*
@@ -3682,6 +3683,10 @@ do_idle(struct acpi_softc *sc, enum acpi_sleep_state *slp_state,
     cpu_idle(0);
 
     intr_resume(false);
+#elif defined(__aarch64__)
+    dsb(sy);
+    cpu_idle(0);
+#endif
 
 bounce:
     intr_restore(rflags);
@@ -3711,6 +3716,9 @@ check_post_suspend_to_idle(device_t dev)
 		    "Resumed from suspend-to-idle on AMD processor but "
 		    "amdsmu(4) is not attached; unable to verify S0i3 entry. "
 		    "It is unlikely the system entered a deep sleep state.\n");
+		break;
+#elif defined(__aarch64__)
+	case 0:
 		break;
 #endif
 	default:
@@ -3829,7 +3837,7 @@ acpi_EnterSleepState(struct acpi_softc *sc, enum power_stype stype)
 	do_sleep(sc, &slp_state, intr, acpi_sstate);
 	break;
     case POWER_STYPE_SUSPEND_TO_IDLE:
-#if defined(__amd64__)
+#if defined(__amd64__) || defined(__aarch64__)
 	do_idle(sc, &slp_state, intr);
 	break;
 #endif

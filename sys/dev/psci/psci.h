@@ -40,6 +40,9 @@ extern bool psci_present;
 
 int	psci_cpu_on(unsigned long, unsigned long, unsigned long);
 int	psci_cpu_off(void);	/* Operates on caller. */
+int	psci_cpu_suspend(uint32_t, unsigned long, unsigned long);
+bool	psci_system_suspend_supported(void);
+int	psci_system_suspend(unsigned long, unsigned long);
 void	psci_reset(void);
 int32_t	psci_features(uint32_t);
 int	psci_get_version(void);
@@ -89,6 +92,7 @@ psci_call(register_t a, register_t b, register_t c, register_t d)
 #define	PSCI_FNID_SYSTEM_OFF		0x84000008
 #define	PSCI_FNID_SYSTEM_RESET		0x84000009
 #define	PSCI_FNID_FEATURES		0x8400000a
+#define	PSCI_FNID_SYSTEM_SUSPEND	0xc400000e
 #else
 #define	PSCI_FNID_VERSION		0x84000000
 #define	PSCI_FNID_CPU_SUSPEND		0x84000001
@@ -101,6 +105,7 @@ psci_call(register_t a, register_t b, register_t c, register_t d)
 #define	PSCI_FNID_SYSTEM_OFF		0x84000008
 #define	PSCI_FNID_SYSTEM_RESET		0x84000009
 #define	PSCI_FNID_FEATURES		0x8400000a
+#define	PSCI_FNID_SYSTEM_SUSPEND	0x8400000e
 #endif
 
 #define	PSCI_VER_MAJOR(v)		(((v) >> 16) & 0xFF)
@@ -123,6 +128,7 @@ enum psci_fn {
 	PSCI_FN_MIGRATE_INFO_UP_CPU,
 	PSCI_FN_SYSTEM_OFF,
 	PSCI_FN_SYSTEM_RESET,
+	PSCI_FN_SYSTEM_SUSPEND,
 	PSCI_FN_MAX
 };
 #endif
