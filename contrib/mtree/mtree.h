@@ -34,6 +34,8 @@
 #ifndef _MTREE_H_
 #define	_MTREE_H_
 
+#include <sys/stat.h>	/* before struct _node: cross-build stat.h renames st_mtimespec */
+
 #define	KEYDEFAULT	(F_GID | F_MODE | F_NLINK | F_SIZE | F_SLINK | \
 			F_TIME | F_TYPE | F_UID | F_FLAGS)
 
