@@ -55,6 +55,20 @@ struct thread;
  */
 typedef bool systrap_hook_t(struct thread *td);
 extern systrap_hook_t *systrap_hook;
+
+/*
+ * systrap(2): how a process builds its table.  The call has a number of its
+ * own so that a jail's system call filter can name it and no other module
+ * can ever answer in its place; the operations are the module's, and the
+ * call is ENOSYS while no module has registered.  systrap_call_lock is held
+ * shared across a call and exclusively to set or clear the pointer, so a
+ * module that has cleared it has no call in flight.
+ */
+struct sx;
+typedef int systrap_call_t(struct thread *td, long op, size_t start,
+    size_t len);
+extern systrap_call_t *systrap_call;
+extern struct sx systrap_call_lock;
 #endif
 
 #endif /* !_SYS_SYSTRAP_H_ */

@@ -480,6 +480,7 @@ typedef int (__sys_pddupfd_t)(int, int, int);
 typedef int (__sys_pdptrace_t)(int, int, int, void *, int);
 typedef int (__sys_chaltroot_t)(const char *);
 typedef int (__sys_fchaltroot_t)(int);
+typedef int (__sys_systrap_t)(long, size_t, size_t);
 
 _Noreturn void __sys__exit(int rval);
 int __sys_fork(void);
@@ -895,6 +896,7 @@ int __sys_pddupfd(int pd, int fd, int flags);
 int __sys_pdptrace(int req, int pfd, int lwpid, void * addr, int data);
 int __sys_chaltroot(const char * path);
 int __sys_fchaltroot(int fd);
+int __sys_systrap(long op, size_t start, size_t len);
 __END_DECLS
 
 #endif /* __LIBSYS_H_ */

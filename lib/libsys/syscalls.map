@@ -835,4 +835,6 @@ FBSDprivate_1.0 {
 	__sys_chaltroot;
 	_fchaltroot;
 	__sys_fchaltroot;
+	_systrap;
+	__sys_systrap;
 };

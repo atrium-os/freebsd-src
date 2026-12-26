@@ -3411,5 +3411,12 @@
 		    int fd
 		);
 	}
+608	AUE_NULL	STD|CAPENABLED {
+		int systrap(
+			long op,
+			size_t start,
+			size_t len
+		);
+	}
 
 ; vim: syntax=off

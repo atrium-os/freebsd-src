@@ -44,6 +44,21 @@
 
 /* Syscall traps (<sys/systrap.h>): set by the module that implements them. */
 systrap_hook_t *systrap_hook;
+systrap_call_t *systrap_call;
+struct sx systrap_call_lock;
+SX_SYSINIT(systrap_call, &systrap_call_lock, "systrap call");
+
+int
+sys_systrap(struct thread *td, struct systrap_args *uap)
+{
+	int error;
+
+	sx_slock(&systrap_call_lock);
+	error = systrap_call == NULL ? ENOSYS :
+	    systrap_call(td, uap->op, uap->start, uap->len);
+	sx_sunlock(&systrap_call_lock);
+	return (error);
+}
 
 /*
  * Acts like "nosys" but can be identified in sysent for dynamic call

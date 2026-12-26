@@ -1954,6 +1954,11 @@ struct chaltroot_args {
 struct fchaltroot_args {
 	char fd_l_[PADL_(int)]; int fd; char fd_r_[PADR_(int)];
 };
+struct systrap_args {
+	char op_l_[PADL_(long)]; long op; char op_r_[PADR_(long)];
+	char start_l_[PADL_(size_t)]; size_t start; char start_r_[PADR_(size_t)];
+	char len_l_[PADL_(size_t)]; size_t len; char len_r_[PADR_(size_t)];
+};
 int	sys__exit(struct thread *, struct _exit_args *);
 int	sys_fork(struct thread *, struct fork_args *);
 int	sys_read(struct thread *, struct read_args *);
@@ -2369,6 +2374,7 @@ int	sys_pddupfd(struct thread *, struct pddupfd_args *);
 int	sys_pdptrace(struct thread *, struct pdptrace_args *);
 int	sys_chaltroot(struct thread *, struct chaltroot_args *);
 int	sys_fchaltroot(struct thread *, struct fchaltroot_args *);
+int	sys_systrap(struct thread *, struct systrap_args *);
 
 #ifdef COMPAT_43
 
@@ -3321,6 +3327,7 @@ int	freebsd14_setgroups(struct thread *, struct freebsd14_setgroups_args *);
 #define	SYS_AUE_pdptrace	AUE_PDPTRACE
 #define	SYS_AUE_chaltroot	AUE_CHALTROOT
 #define	SYS_AUE_fchaltroot	AUE_FCHALTROOT
+#define	SYS_AUE_systrap	AUE_NULL
 
 #undef PAD_
 #undef PADL_
