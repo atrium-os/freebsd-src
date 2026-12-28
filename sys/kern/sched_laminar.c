@@ -1004,6 +1004,22 @@ static int laminar_transferable(struct laminar_tdq *);
 static __inline bool laminar_is_timeshare(struct thread *);
 
 /*
+ * Whether a thread's vruntime is kept: its class is timeshare,
+ * whatever its priority now.  A timeshare thread that wakes from a
+ * kernel sleep still has its sleep priority (kernel range) when it is
+ * added, so laminar_is_timeshare() is false for it until userret; its
+ * vruntime must still be bounded against the floor and moved with it,
+ * or it reaches the SoA picker at the next slice end with whatever it
+ * had on another CPU, seconds of credit or debt.
+ */
+static __inline bool
+laminar_keeps_vruntime(struct thread *td)
+{
+
+	return (PRI_BASE(td->td_pri_class) == PRI_TIMESHARE);
+}
+
+/*
  * Credit a thread may arrive with, in base slices of its own running.
  * Its virtual time is never put more than this below a queue's floor.
  */
@@ -1051,7 +1067,7 @@ laminar_rebase_vruntime(struct thread *td, struct laminar_tdq *from,
 	struct td_sched *ts = td_get_sched(td);
 	uint64_t f_from, f_to, v;
 
-	if (from == to || !laminar_is_timeshare(td))
+	if (from == to || !laminar_keeps_vruntime(td))
 		return;
 	f_from = atomic_load_64(&from->ltdq_vtime);
 	f_to = atomic_load_64(&to->ltdq_vtime);
@@ -4074,10 +4090,12 @@ tdq_add_internal(struct laminar_tdq *tdq, struct thread *td, int flags)
 	 * within lag_cap of the destination floor, so the SoA picker
 	 * treats the arriver fairly against local incumbents.
 	 *
-	 * Only applies to timeshare threads -- realtime/idle classes
-	 * don't use vruntime.
+	 * Only applies to timeshare-class threads -- realtime/idle
+	 * classes don't use vruntime.  By class, not by priority: a
+	 * thread woken from a kernel sleep is added at its sleep
+	 * priority, and is in the SoA picker from its next slice end.
 	 */
-	if (laminar_is_timeshare(td)) {
+	if (laminar_keeps_vruntime(td)) {
 		struct td_sched *ts = td_get_sched(td);
 		uint64_t floor = atomic_load_64(&tdq->ltdq_vtime);
 		uint64_t cap = laminar_lag_limit(td);
