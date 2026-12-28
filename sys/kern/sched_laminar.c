@@ -1010,6 +1010,12 @@ static __inline bool laminar_is_timeshare(struct thread *);
 static u_int laminar_lag_slices = 1;
 
 /*
+ * Whether a thread that wakes or forks keeps a debt (vruntime above
+ * the floor, up to laminar_lag_limit) or has it forgiven.
+ */
+static u_int laminar_keep_debt = 1;
+
+/*
  * Most a thread's virtual time may sit below a queue's floor when it
  * joins that queue, and never more than laminar_lag_cap.  vruntime
  * grows by eff_weight per tick the thread runs (eff_weight is a cost
@@ -4098,25 +4104,26 @@ tdq_add_internal(struct laminar_tdq *tdq, struct thread *td, int flags)
 		 * earn "credit" locally, balancer migrates again on
 		 * next cycle, clamp again, etc.
 		 *
-		 * For wakeups / forks (non-YIELDING) clamp DOWN as well:
-		 * the arriver is fresh and should be competitive locally.
+		 * For wakeups / forks (non-YIELDING) a debt is kept
+		 * up to the same bound as a credit: at most
+		 * laminar_lag_limit above the floor, one slice of the
+		 * thread's own running by default.  Every move between
+		 * CPUs is rebased, so what is above the floor is this
+		 * thread's own use and not another queue's floor.
+		 * Forgiving all of it (clamping down to the floor, as
+		 * kern.sched.keep_debt=0 still does) lets a thread that
+		 * runs hard and sleeps briefly take more than its share.
 		 */
 		if (ts->ts_vruntime < lo) {
 			ts->ts_vruntime = lo;
-		} else if ((flags & SRQ_YIELDING) == 0 &&
-		    ts->ts_vruntime > floor) {
-			/*
-			 * Clamp DOWN to floor (not floor+cap).  Waker
-			 * is competitive locally and the picker (pure
-			 * min-vruntime) will pick it on the next
-			 * sched_choose.  floor+cap = floor+1M was way
-			 * too lenient -- waker stayed above local floor
-			 * by up to cap/eff_weight = 10s of incumbent
-			 * vruntime advancement before picker switched.
-			 * SRQ_YIELDING (balancer migration) skipped to
-			 * preserve cross-CPU fairness accounting.
-			 */
-			ts->ts_vruntime = floor;
+		} else if ((flags & SRQ_YIELDING) == 0) {
+			uint64_t hi = laminar_keep_debt ?
+			    floor + cap : floor;
+
+			if (hi < floor)		/* overflow */
+				hi = UINT64_MAX;
+			if (ts->ts_vruntime > hi)
+				ts->ts_vruntime = hi;
 		}
 	}
 
@@ -7188,6 +7195,10 @@ SYSCTL_UINT(_kern_sched, OID_AUTO, lag_slices, CTLFLAG_RW,
     &laminar_lag_slices, 0,
     "Laminar: credit an arriving thread may have below the per-CPU floor, "
     "in base slices of its own running at its own weight");
+SYSCTL_UINT(_kern_sched, OID_AUTO, keep_debt, CTLFLAG_RW,
+    &laminar_keep_debt, 0,
+    "Laminar: 1 = a waking thread keeps up to lag_slices of debt above "
+    "the per-CPU floor; 0 = it is forgiven (put at the floor)");
 SYSCTL_ULONG(_kern_sched, OID_AUTO, wake_pick_max_us, CTLFLAG_RW,
     &laminar_wake_pick_max_us, 0,
     "Laminar: max wake-to-on-cpu delay (us) since reset.  Write 0 to reset.");
