@@ -4631,6 +4631,15 @@ sched_laminar_switch(struct thread *td, int flags)
 		srqflag = SRQ_OURSELF | SRQ_YIELDING |
 		    (preempted ? SRQ_PREEMPTED : 0);
 #ifdef SMP
+		/*
+		 * Its cpuset no longer allows this CPU
+		 * (sched_laminar_affinity made it switch): requeue it
+		 * on one that is allowed, through the branch below.
+		 */
+		if (!THREAD_CAN_SCHED(td, td_get_sched(td)->ts_cpu) &&
+		    THREAD_CAN_MIGRATE(td))
+			td_get_sched(td)->ts_cpu =
+			    sched_laminar_pickcpu(td, 0);
 		if (td_get_sched(td)->ts_cpu != PCPU_GET(cpuid)) {
 			/*
 			 * sched_bind() set ts_cpu to a different CPU.  Move
@@ -7461,16 +7470,35 @@ sched_laminar_is_bound(struct thread *td)
 static void
 sched_laminar_affinity(struct thread *td)
 {
+#ifdef SMP
+	struct td_sched *ts = td_get_sched(td);
+#endif
 
 	/*
-	 * cpuset change notification.  With single-CPU enqueue (A.3d)
-	 * we have nothing to recompute: the thread already runs only on
-	 * the CPU that enqueued it, and re-spawn after cpuset change
-	 * will pick the right CPU via the new mask.  When cross-CPU
-	 * placement lands, this slot becomes a real recompute and
-	 * possibly an IPI to force migration.
+	 * cpuset change notification.  A thread whose CPU is no longer
+	 * in its mask is moved now, not at its next sleep: a thread
+	 * that never sleeps would otherwise keep running where the
+	 * cpuset (a jail's confinement, a pinned load) forbids it.
+	 * Queued: take it off and put it back, so pickcpu chooses
+	 * within the mask.  Running: make it switch; the switch path
+	 * sees its CPU is not allowed and moves it (with its vruntime
+	 * rebased).  Mirrors ULE's sched_affinity.
 	 */
 	THREAD_LOCK_ASSERT(td, MA_OWNED);
+#ifdef SMP
+	if (THREAD_CAN_SCHED(td, ts->ts_cpu))
+		return;
+	if (TD_ON_RUNQ(td)) {
+		sched_laminar_rem(td);
+		sched_laminar_add(td, SRQ_BORING | SRQ_HOLDTD);
+		return;
+	}
+	if (!TD_IS_RUNNING(td))
+		return;
+	ast_sched_locked(td, TDA_SCHED);
+	if (td != curthread)
+		ipi_cpu(ts->ts_cpu, IPI_PREEMPT);
+#endif
 }
 
 /*
