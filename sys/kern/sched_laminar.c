@@ -1011,10 +1011,12 @@ static u_int laminar_lag_slices = 1;
 
 /*
  * Most a thread's virtual time may sit below a queue's floor when it
- * joins that queue: laminar_lag_slices slices of the thread's own
- * running at its own weight (so the same length of time whatever its
- * nice or jail), and never more than laminar_lag_cap.  A thread that
- * slept for seconds gets at most that much of a head start.
+ * joins that queue, and never more than laminar_lag_cap.  vruntime
+ * grows by eff_weight per tick the thread runs (eff_weight is a cost
+ * per tick, smaller for heavier threads), so sched_slice * eff_weight
+ * is one base slice of this thread's own running: the head start is
+ * laminar_lag_slices slices of time whatever its nice or jail.  A
+ * thread that slept for seconds gets no more than that.
  */
 static __inline uint64_t
 laminar_lag_limit(struct thread *td)
@@ -6470,7 +6472,8 @@ sched_laminar_add(struct thread *td, int flags)
 	struct laminar_tdq *tdq;
 	int lowpri;
 #ifdef SMP
-	int cpu;
+	struct laminar_tdq *from;
+	int cpu, was;
 #endif
 
 	THREAD_LOCK_ASSERT(td, MA_OWNED);
@@ -6479,10 +6482,18 @@ sched_laminar_add(struct thread *td, int flags)
 	/*
 	 * Pick a target CPU and acquire its tdq lock, migrating the
 	 * thread lock if needed.  sched_laminar_setcpu returns with that
-	 * tdq's lock held and td_lock pointed at it.
+	 * tdq's lock held and td_lock pointed at it.  A thread placed on
+	 * another CPU than its last (a wake, a fork's child, a
+	 * pickcpu move) keeps its place relative to the floor, as a
+	 * balancer move does.
 	 */
+	was = td_get_sched(td)->ts_cpu;
+	from = (was >= 0 && was <= mp_maxid && !CPU_ABSENT(was)) ?
+	    LAMINAR_TDQ_CPU(was) : NULL;
 	cpu = sched_laminar_pickcpu(td, flags);
 	tdq = sched_laminar_setcpu(td, cpu, flags);
+	if (from != NULL)
+		laminar_rebase_vruntime(td, from, tdq);
 	lowpri = tdq_add_internal(tdq, td, flags);
 	if (cpu != PCPU_GET(cpuid)) {
 		/*
