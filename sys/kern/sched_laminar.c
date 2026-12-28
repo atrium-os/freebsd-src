@@ -1031,6 +1031,9 @@ static u_int laminar_lag_slices = 1;
  */
 static u_int laminar_keep_debt = 1;
 
+/* Switches that found the thread's CPU outside its cpuset and could not move it. */
+static u_long laminar_affinity_unmoved;
+
 /*
  * Most a thread's virtual time may sit below a queue's floor when it
  * joins that queue, and never more than laminar_lag_cap.  vruntime
@@ -4637,9 +4640,18 @@ sched_laminar_switch(struct thread *td, int flags)
 		 * on one that is allowed, through the branch below.
 		 */
 		if (!THREAD_CAN_SCHED(td, td_get_sched(td)->ts_cpu) &&
-		    THREAD_CAN_MIGRATE(td))
+		    THREAD_CAN_MIGRATE(td)) {
 			td_get_sched(td)->ts_cpu =
 			    sched_laminar_pickcpu(td, 0);
+			/*
+			 * pickcpu falls back to this CPU, and a lane
+			 * entity's le_cpu comes before the mask: either
+			 * leaves the thread where its cpuset forbids it.
+			 * Count it so a broken confinement shows.
+			 */
+			if (!THREAD_CAN_SCHED(td, td_get_sched(td)->ts_cpu))
+				laminar_affinity_unmoved++;
+		}
 		if (td_get_sched(td)->ts_cpu != PCPU_GET(cpuid)) {
 			/*
 			 * sched_bind() set ts_cpu to a different CPU.  Move
@@ -7222,6 +7234,11 @@ SYSCTL_UINT(_kern_sched, OID_AUTO, lag_slices, CTLFLAG_RW,
     &laminar_lag_slices, 0,
     "Laminar: credit an arriving thread may have below the per-CPU floor, "
     "in base slices of its own running at its own weight");
+SYSCTL_ULONG(_kern_sched, OID_AUTO, affinity_unmoved, CTLFLAG_RD,
+    &laminar_affinity_unmoved, 0,
+    "Laminar: switches that found a thread outside its cpuset and could "
+    "not move it (should stay 0; a deadline-lane CPU outside the mask "
+    "is one way)");
 SYSCTL_UINT(_kern_sched, OID_AUTO, keep_debt, CTLFLAG_RW,
     &laminar_keep_debt, 0,
     "Laminar: 1 = a waking thread keeps up to lag_slices of debt above "
