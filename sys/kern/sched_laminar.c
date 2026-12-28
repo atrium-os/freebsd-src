@@ -1001,6 +1001,59 @@ extern u_long laminar_owe_clears;
 #define	LAMINAR_WAKE_LONG_US	100000ULL
 static void sched_laminar_rem(struct thread *);
 static int laminar_transferable(struct laminar_tdq *);
+static __inline bool laminar_is_timeshare(struct thread *);
+
+/*
+ * Credit a thread may arrive with, in base slices of its own running.
+ * Its virtual time is never put more than this below a queue's floor.
+ */
+static u_int laminar_lag_slices = 1;
+
+/*
+ * Most a thread's virtual time may sit below a queue's floor when it
+ * joins that queue: laminar_lag_slices slices of the thread's own
+ * running at its own weight (so the same length of time whatever its
+ * nice or jail), and never more than laminar_lag_cap.  A thread that
+ * slept for seconds gets at most that much of a head start.
+ */
+static __inline uint64_t
+laminar_lag_limit(struct thread *td)
+{
+	uint64_t cap;
+
+	cap = (uint64_t)laminar_lag_slices * (uint64_t)imax(sched_slice, 1) *
+	    laminar_compute_eff_weight(td_get_sched(td)->ts_weight,
+	    laminar_prison_of(td));
+	if (cap > laminar_lag_cap)
+		cap = laminar_lag_cap;
+	return (cap);
+}
+
+/*
+ * A thread leaving queue `from' for queue `to' keeps its place
+ * relative to the floor: v - from.floor + to.floor.  The floors of
+ * two queues drift apart by their loads, so a raw vruntime carried
+ * across would be a debt or a credit that nobody earned.  The lower
+ * bound against `to's floor is applied by tdq_add_internal.
+ */
+static __inline void
+laminar_rebase_vruntime(struct thread *td, struct laminar_tdq *from,
+    struct laminar_tdq *to)
+{
+	struct td_sched *ts = td_get_sched(td);
+	uint64_t f_from, f_to, v;
+
+	if (from == to || !laminar_is_timeshare(td))
+		return;
+	f_from = atomic_load_64(&from->ltdq_vtime);
+	f_to = atomic_load_64(&to->ltdq_vtime);
+	v = ts->ts_vruntime;
+	if (v >= f_from)
+		v = f_to + (v - f_from);
+	else
+		v = (f_from - v < f_to) ? f_to - (f_from - v) : 0;
+	ts->ts_vruntime = v;
+}
 
 /*
  * Initialize a per-CPU runqueue.  Called once per CPU at boot.
@@ -1498,11 +1551,18 @@ tdq_choose(struct laminar_tdq *tdq)
 	if (tdq->ltdq_ts_n != 0) {
 		uint32_t i = laminar_min_index(tdq);
 		/*
-		 * Advance the per-CPU vruntime floor to the winner's
-		 * vruntime.  Lockless readers (sched_laminar_wakeup's
-		 * lag-cap rebase) tolerate slightly stale values.
+		 * The per-CPU vruntime floor only rises: it becomes the
+		 * winner's vruntime when that is higher.  A winner below
+		 * the floor is a thread with credit (a sleeper, at most
+		 * laminar_lag_limit below); letting the floor fall to it
+		 * would let the next arrival's credit be counted from
+		 * there, so credits would add up and busy threads starve
+		 * for seconds.  Lockless readers (tdq_add_internal's
+		 * bound, laminar_v_fair) tolerate slightly stale values.
 		 */
-		atomic_store_64(&tdq->ltdq_vtime, tdq->ltdq_vruntime[i]);
+		if (tdq->ltdq_vruntime[i] > tdq->ltdq_vtime)
+			atomic_store_64(&tdq->ltdq_vtime,
+			    tdq->ltdq_vruntime[i]);
 		/*
 		 * Atrium diag (#65): validate the picked slot points at a
 		 * thread genuinely queued HERE. An orphaned/recycled slot
@@ -2397,6 +2457,7 @@ laminar_balance_pair(struct laminar_tdq *high, struct laminar_tdq *low)
 	 */
 	thread_lock_block_wait(td);
 	sched_laminar_rem(td);
+	laminar_rebase_vruntime(td, high, low);
 	td->td_lock = LAMINAR_TDQ_LOCKPTR(low);
 	td_get_sched(td)->ts_cpu = dst_cpu;
 	{
@@ -4011,7 +4072,7 @@ tdq_add_internal(struct laminar_tdq *tdq, struct thread *td, int flags)
 	if (laminar_is_timeshare(td)) {
 		struct td_sched *ts = td_get_sched(td);
 		uint64_t floor = atomic_load_64(&tdq->ltdq_vtime);
-		uint64_t cap = laminar_lag_cap;
+		uint64_t cap = laminar_lag_limit(td);
 		uint64_t lo = (floor > cap) ? (floor - cap) : 0;
 
 		/*
@@ -4027,6 +4088,10 @@ tdq_add_internal(struct laminar_tdq *tdq, struct thread *td, int flags)
 		 * old UP-only behaviour -- the migrant's vruntime
 		 * represents accumulated work on the source CPU and
 		 * should be preserved, not clamped down to local floor.
+		 * The mover rebases it onto this floor first
+		 * (laminar_rebase_vruntime), so what is preserved is its
+		 * place relative to the floor, not a raw value from a
+		 * queue whose floor may be far away.
 		 * Otherwise balancer ping-pong: migrate, clamp down,
 		 * earn "credit" locally, balancer migrates again on
 		 * next cycle, clamp again, etc.
@@ -4550,6 +4615,7 @@ sched_laminar_switch(struct thread *td, int flags)
 			struct laminar_tdq *tdn =
 			    LAMINAR_TDQ_CPU(td_get_sched(td)->ts_cpu);
 			tdq_load_rem(tdq, td);
+			laminar_rebase_vruntime(td, tdq, tdn);
 			LAMINAR_TDQ_UNLOCK(tdq);
 			LAMINAR_TDQ_LOCK(tdn);
 			{
@@ -6481,7 +6547,9 @@ sched_laminar_add(struct thread *td, int flags)
 				 * slice quantum.  Controller can drive R on
 				 * load_pct -- RLC-shaped, no slice_min special
 				 * case.  Unit: 1 stathz tick of nice-0
-				 * runtime = LAMINAR_NICE_0_WEIGHT^2.
+				 * runtime = LAMINAR_NICE_0_WEIGHT (the
+				 * eff_weight of nice 0 in a jail of one
+				 * thread), so one R is one slice of it.
 				 */
 				uint64_t r_band = (uint64_t)(atomic_load_int(
 				    &tdq->ltdq_resistance) +
@@ -7055,11 +7123,11 @@ sched_laminar_relinquish(struct thread *td)
 }
 
 /*
- * Maximum lag (in vruntime units) by which a just-woken thread may
- * sit below the per-CPU vruntime floor.  Without this cap a thread
- * that slept for seconds would arrive with a stale (low) vruntime
- * and starve every other timeshare thread on the CPU until its
- * accumulator caught up.  Tunable for measurement.
+ * Ceiling (in vruntime units) on how far an arriving thread may sit
+ * below the per-CPU vruntime floor.  The bound itself is
+ * laminar_lag_limit(): laminar_lag_slices slices at the thread's own
+ * weight; this only caps it for very heavy weights (large jails).
+ * Tunable for measurement.
  */
 u_long laminar_lag_cap = 1000000;
 /*
@@ -7103,7 +7171,12 @@ u_long laminar_preempt_cooldown = 2;
 SYSCTL_DECL(_kern_sched);
 SYSCTL_ULONG(_kern_sched, OID_AUTO, lag_cap, CTLFLAG_RW,
     &laminar_lag_cap, 0,
-    "Laminar: max vruntime units a waker may sit below the per-CPU floor");
+    "Laminar: ceiling, in vruntime units, on how far an arriving thread "
+    "may sit below the per-CPU floor (the bound is lag_slices first)");
+SYSCTL_UINT(_kern_sched, OID_AUTO, lag_slices, CTLFLAG_RW,
+    &laminar_lag_slices, 0,
+    "Laminar: credit an arriving thread may have below the per-CPU floor, "
+    "in base slices of its own running at its own weight");
 SYSCTL_ULONG(_kern_sched, OID_AUTO, wake_pick_max_us, CTLFLAG_RW,
     &laminar_wake_pick_max_us, 0,
     "Laminar: max wake-to-on-cpu delay (us) since reset.  Write 0 to reset.");
